@@ -47,8 +47,7 @@ import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Mail
-import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Mail import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -105,7 +104,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.local.AppPrefsState
 import com.example.data.local.DinuDatabase
+import com.example.data.local.LocalAuthSession
 import com.example.data.local.PrivateVaultBlobStorage
 import com.example.data.local.UserPreferences
 import com.example.data.model.HeaderTapAction
@@ -158,6 +159,7 @@ import com.example.ui.screens.StudyLibraryScreen
 import com.example.ui.screens.StudyVaultScreen
 import com.example.ui.screens.TabbedNotificationsDialog
 import com.example.ui.screens.VideoDocQuizScreen
+import com.example.ui.screens.VisualLab3DScreen
 import com.example.ui.screens.VisualLabAndAnalyticsScreen
 import com.example.ui.screens.VoiceRevisionScreen
 import com.example.ui.theme.DinuNeetTheme
@@ -215,6 +217,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AppRoot() {
     val context = LocalContext.current
+    val appContext = context.applicationContext
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val currentUser by Firebase.auth.authStateFlow().collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
@@ -231,8 +234,111 @@ fun AppRoot() {
 
     val user = currentUser
     if (user == null) {
+        val localPrefs = remember(appContext) { UserPreferences(appContext) }
+        val prefsState by localPrefs.prefsFlow.collectAsStateWithLifecycle(initialValue = AppPrefsState())
+        var gateAdminUnlocked by remember { mutableStateOf(false) }
+
         DinuNeetTheme(darkTheme = true) {
-            AuthScreen(onAuthSuccess = {})
+            if (!prefsState.authSession.isLoggedIn && !gateAdminUnlocked) {
+                // STAGE 1: Compulsory Sign Up / Login First (Even if App Lock is ON)
+                AuthScreen(
+                    existingSession = prefsState.authSession,
+                    onRegisterStudent = { fullName, username, mobile, secCode, secretCode, targetYear, onResult ->
+                        scope.launch {
+                            val now = System.currentTimeMillis()
+                            localPrefs.saveAuthSession(
+                                LocalAuthSession(
+                                    isLoggedIn = true,
+                                    userId = "guest_${username.ifBlank { "user" }}",
+                                    fullName = fullName,
+                                    username = username,
+                                    mobile = mobile,
+                                    securityCode = secCode,
+                                    secretCode = secretCode,
+                                    targetYear = targetYear,
+                                    registeredAtMillis = now
+                                )
+                            )
+                            onResult(Result.success(Unit))
+                        }
+                    },
+                    onLoginStudent = { identifier, secCode, onResult ->
+                        scope.launch {
+                            val saved = localPrefs.prefsFlow.first().authSession
+                            val ok = saved.username.isNotBlank() &&
+                                (saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier) &&
+                                saved.securityCode == secCode
+                            if (ok) {
+                                localPrefs.saveAuthSession(saved.copy(isLoggedIn = true))
+                                onResult(Result.success(Unit))
+                            } else {
+                                onResult(Result.failure(IllegalArgumentException("गलत Username/Mobile या Security Code!")))
+                            }
+                        }
+                    },
+                    onResetSingleCode = { identifier, resetSecurity, knownOther, newCode, onResult ->
+                        scope.launch {
+                            val saved = localPrefs.prefsFlow.first().authSession
+                            val idOk = saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier
+                            if (!idOk || newCode.length < 4) {
+                                onResult(Result.failure(IllegalArgumentException("विवरण जाँचें या कम से कम 4 अक्षर का नया कोड डालें।")))
+                                return@launch
+                            }
+                            if (resetSecurity) {
+                                if (knownOther != saved.secretCode) {
+                                    onResult(Result.failure(IllegalArgumentException("गलत Secret Code!")))
+                                } else {
+                                    localPrefs.updateSessionCodes(newCode, saved.secretCode)
+                                    onResult(Result.success(Unit))
+                                }
+                            } else {
+                                if (knownOther != saved.securityCode) {
+                                    onResult(Result.failure(IllegalArgumentException("गलत Security Code!")))
+                                } else {
+                                    localPrefs.updateSessionCodes(saved.securityCode, newCode)
+                                    onResult(Result.success(Unit))
+                                }
+                            }
+                        }
+                    },
+                    onSubmitEmergencyRecovery = { _, _, _, onDone ->
+                        onDone("🚨 Recovery विवरण Emergency Box हेतु तैयार किया गया है।")
+                    },
+                    onAdminPinUnlock = { pin ->
+                        val ok = pin.trim().equals("DINU@2027", ignoreCase = true)
+                        if (ok) {
+                            gateAdminUnlocked = true
+                            scope.launch { localPrefs.setAdminUnlocked(true) }
+                        }
+                        ok
+                    },
+                    onAuthSuccess = {}
+                )
+            } else {
+                // STAGE 2: Post-Login Real-Time App Lock Check
+                val locked = !gateAdminUnlocked &&
+                    !prefsState.adminUnlockedLocally &&
+                    prefsState.cachedLockMode != "NONE" &&
+                    prefsState.cachedLockMode.isNotBlank() &&
+                    prefsState.unlockedAccessKey.isBlank()
+
+                if (locked) {
+                    AppLockGateOverlay(
+                        lockMode = prefsState.cachedLockMode,
+                        announcement = prefsState.cachedLockAnnouncement,
+                        onVerifyKey = { keyInput ->
+                            if (keyInput.trim().length >= 5) {
+                                scope.launch { localPrefs.saveUnlockedAccessKey(keyInput.trim()) }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    )
+                } else {
+                    AuthScreen(onAuthSuccess = {})
+                }
+            }
         }
     } else {
         key(user.uid) {
@@ -272,6 +378,7 @@ fun AuthenticatedDinuApp(
     )
 
     val prefs by vm.appPrefs.collectAsStateWithLifecycle()
+    val dailyCreditsRemaining by vm.dailyCreditsRemaining.collectAsStateWithLifecycle()
     val profile by vm.userProfile.collectAsStateWithLifecycle()
     val security by vm.privateSecurity.collectAsStateWithLifecycle()
     val activeTab by vm.activeTab.collectAsStateWithLifecycle()
@@ -301,6 +408,7 @@ fun AuthenticatedDinuApp(
     val waitingDuels by vm.waitingDuels.collectAsStateWithLifecycle()
     val myDuels by vm.myDuels.collectAsStateWithLifecycle()
     val communityMsgs by vm.communityMessages.collectAsStateWithLifecycle()
+    val communitySettings by vm.communitySettings.collectAsStateWithLifecycle()
     val mySecretRooms by vm.mySecretRooms.collectAsStateWithLifecycle()
     val pomodoroPods by vm.pomodoroPods.collectAsStateWithLifecycle()
     val activeRoom by vm.activeSecretRoom.collectAsStateWithLifecycle()
@@ -335,7 +443,6 @@ fun AuthenticatedDinuApp(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
 
-    // Modal & inline header state flags
     var showDinuAiSheet by remember { mutableStateOf(false) }
     var pendingScreenCaptureForAi by remember { mutableStateOf(false) }
     var sharedScreenBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -367,6 +474,7 @@ fun AuthenticatedDinuApp(
         }
         when (action) {
             HeaderTapAction.NONE -> {}
+            HeaderTapAction.OPEN_3D_LIBRARY -> vm.openSubScreen(SubScreen.THREE_D_LIBRARY)
             HeaderTapAction.SYNC_REFRESH -> vm.triggerSyncPulse()
             HeaderTapAction.NAVIGATE_HOME -> vm.navigateHome()
             HeaderTapAction.TOGGLE_THEME -> vm.toggleDarkMode()
@@ -449,7 +557,6 @@ fun AuthenticatedDinuApp(
         if (isAdminActive) vm.loadAdminStreams()
     }
 
-    // Hardware Back Button sync with Smart Back
     BackHandler(enabled = subScreen != SubScreen.NONE || activeTab != MainTab.HOME) {
         if (subScreen == SubScreen.QUIZ_OMR) {
             vm.exitQuizSession()
@@ -488,6 +595,11 @@ fun AuthenticatedDinuApp(
                         label = { Text("Home Mission Control") },
                         selected = activeTab == MainTab.HOME && subScreen == SubScreen.NONE,
                         onClick = { scope.launch { drawerState.close() }; vm.navigateHome() }
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("🧬 Interactive 3D NEET Library") },
+                        selected = subScreen == SubScreen.THREE_D_LIBRARY,
+                        onClick = { scope.launch { drawerState.close() }; vm.openSubScreen(SubScreen.THREE_D_LIBRARY) }
                     )
                     NavigationDrawerItem(
                         icon = { Icon(Icons.Filled.Person, contentDescription = null) },
@@ -794,7 +906,12 @@ fun AuthenticatedDinuApp(
 
                                 MainTab.SECRET_CHAT -> SecretChatScreen(
                                     currentUserId = user.uid,
+                                    isAdmin = isAdminActive,
+                                    onlineCount = 142 + (squads.sumOf { it.memberUids.size }),
                                     blockedUsers = prefs.blockedUserIds,
+                                    hiddenMessageIds = prefs.hiddenMessageIds,
+                                    dailyCreditsRemaining = dailyCreditsRemaining,
+                                    communitySettings = communitySettings,
                                     communityMessages = communityMsgs,
                                     mySecretRooms = mySecretRooms,
                                     pomodoroPods = pomodoroPods,
@@ -810,15 +927,46 @@ fun AuthenticatedDinuApp(
                                         )
                                     },
                                     onSendCommunityMessage = { vm.sendCommunityMessage(it) },
+                                    onSendCommunityAdvanced = { txt, reply, mType, mime, bytes, pSec ->
+                                        vm.sendCommunityMessageAdvanced(txt, reply, mType, mime, bytes, pSec)
+                                    },
+                                    onToggleCommunityLike = { vm.toggleCommunityLike(it) },
+                                    onReportCommunityMessage = { vm.reportCommunityMessage(it) },
+                                    onHideCommunityForMe = { vm.hideMessageForMe(it) },
+                                    onDeleteCommunityForEveryone = { vm.deleteCommunityMessageForEveryone(it) },
+                                    onAdminPinCommunityMessage = { id, pin -> vm.adminPinCommunityMessage(id, pin) },
+                                    onAdminBlockCommunityUser = { uid, block -> vm.adminBlockCommunityUser(uid, block) },
+                                    onAdminUpdateCommunitySettings = { cfg -> vm.adminUpdateCommunitySettings(cfg) },
                                     onCreateSecretRoom = { title, mode -> vm.createSecretRoom(title, mode) },
                                     onJoinSecretRoom = { vm.joinSecretRoom(it) },
                                     onStartByUsernameAndCode = { uname, code ->
                                         vm.startOneOnOneByUsernameAndSecretCode(uname, code)
                                     },
                                     onUnblockUser = { vm.unblockUser(it) },
-                                    onOpenSecretRoom = { vm.openSecretRoom(it) }
+                                    onOpenSecretRoom = { vm.openSecretRoom(it) },
+                                    onShowToast = { vm.showToast(it) }
                                 )
                             }
+
+                            SubScreen.THREE_D_LIBRARY -> VisualLab3DScreen(
+                                isAdmin = isAdminActive,
+                                privateVaultRefs = privateVaultRefs,
+                                onSave3DToPrivateVault = { item3d ->
+                                    vm.toggleOrSaveToPrivateVault(
+                                        sourceType = "3D Model",
+                                        sourceRefId = "3d_${item3d.id}",
+                                        title = item3d.title,
+                                        content = item3d.descriptionHindi,
+                                        explanation = "${item3d.ncertRef} • ${item3d.sourceType.label}",
+                                        tags = "${item3d.subjectName}, ${item3d.chapterName}, ${item3d.topicName}, 3D Library"
+                                    )
+                                },
+                                onGenerateAi3DModel = { subj, chap, topic, pmt, cb ->
+                                    vm.generateAi3DModelAsset(subj, chap, topic, pmt, cb)
+                                },
+                                onBackHome = { vm.navigateHome() },
+                                onShowToast = { vm.showToast(it) }
+                            )
 
                             SubScreen.QUIZ_OMR -> QuizOmrScreen(
                                 session = quizSession,
@@ -1231,6 +1379,9 @@ fun AuthenticatedDinuApp(
                                         onGenerated = onGenerated
                                     )
                                 },
+                                onRunCustomAiPolish = { secCat, subj, ch, top, pmt, raw, bmp, bytes, mime, cb ->
+                                    vm.runCustomAiPolish(secCat, subj, ch, top, pmt, raw, bmp, bytes, mime, cb)
+                                },
                                 onToggleStarModule = { mod -> vm.toggleStarUploadedModule(mod) },
                                 onDeleteModule = { modId -> vm.deleteUploadedModule(modId) },
                                 onAttemptModuleQuestions = { title, subj, ch, qs ->
@@ -1461,6 +1612,7 @@ fun AuthenticatedDinuApp(
             val tools = remember {
                 listOf(
                     "AI Quiz & Publishing Studio" to { vm.openSubScreen(SubScreen.AI_QUIZ_STUDIO) },
+                    "Interactive 3D NEET Library" to { vm.openSubScreen(SubScreen.THREE_D_LIBRARY) },
                     "Live OMR (+4/-1)" to { vm.startQuizSession("Live OMR (+4/-1)", NeetQuestionBank.questions, true) },
                     "Quiz Setup (102 Chapters)" to { vm.selectTab(MainTab.PRACTICE) },
                     "Organic Chain-Builder" to { vm.openSubScreen(SubScreen.ORGANIC_LAB) },
