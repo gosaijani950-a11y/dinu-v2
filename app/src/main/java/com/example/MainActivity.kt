@@ -47,7 +47,8 @@ import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Mail import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Mail
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -153,14 +154,13 @@ import com.example.ui.screens.SecretChatScreen
 import com.example.ui.screens.SecretRoomDetailScreen
 import com.example.ui.screens.ShieldRulesDialog
 import com.example.ui.screens.SnapToCloneScreen
-import com.example.ui.screens.StealthNcertScreen
+import com.example.ui.screens.StealthNcertReaderScreen
 import com.example.ui.screens.StreakCalendarBottomSheet
 import com.example.ui.screens.StudyLibraryScreen
 import com.example.ui.screens.StudyVaultScreen
 import com.example.ui.screens.TabbedNotificationsDialog
 import com.example.ui.screens.VideoDocQuizScreen
 import com.example.ui.screens.VisualLab3DScreen
-import com.example.ui.screens.VisualLabAndAnalyticsScreen
 import com.example.ui.screens.VoiceRevisionScreen
 import com.example.ui.theme.DinuNeetTheme
 import com.example.ui.theme.EmeraldRank
@@ -171,6 +171,7 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -204,7 +205,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // MANDATORY STEP 1: Configure App Check synchronously with launch intent BEFORE UI/ViewModels
         configureAppCheck(this, intent)
 
         enableEdgeToEdge()
@@ -240,7 +240,6 @@ fun AppRoot() {
 
         DinuNeetTheme(darkTheme = true) {
             if (!prefsState.authSession.isLoggedIn && !gateAdminUnlocked) {
-                // STAGE 1: Compulsory Sign Up / Login First (Even if App Lock is ON)
                 AuthScreen(
                     existingSession = prefsState.authSession,
                     onRegisterStudent = { fullName, username, mobile, secCode, secretCode, targetYear, onResult ->
@@ -264,12 +263,14 @@ fun AppRoot() {
                     },
                     onLoginStudent = { identifier, secCode, onResult ->
                         scope.launch {
-                            val saved = localPrefs.prefsFlow.first().authSession
+                            val currentPrefs = localPrefs.prefsFlow.first()
+                            val saved: LocalAuthSession = currentPrefs.authSession
                             val ok = saved.username.isNotBlank() &&
                                 (saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier) &&
                                 saved.securityCode == secCode
                             if (ok) {
-                                localPrefs.saveAuthSession(saved.copy(isLoggedIn = true))
+                                val updatedSession: LocalAuthSession = saved.copy(isLoggedIn = true)
+                                localPrefs.saveAuthSession(updatedSession)
                                 onResult(Result.success(Unit))
                             } else {
                                 onResult(Result.failure(IllegalArgumentException("गलत Username/Mobile या Security Code!")))
@@ -278,7 +279,8 @@ fun AppRoot() {
                     },
                     onResetSingleCode = { identifier, resetSecurity, knownOther, newCode, onResult ->
                         scope.launch {
-                            val saved = localPrefs.prefsFlow.first().authSession
+                            val currentPrefs = localPrefs.prefsFlow.first()
+                            val saved: LocalAuthSession = currentPrefs.authSession
                             val idOk = saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier
                             if (!idOk || newCode.length < 4) {
                                 onResult(Result.failure(IllegalArgumentException("विवरण जाँचें या कम से कम 4 अक्षर का नया कोड डालें।")))
@@ -315,7 +317,6 @@ fun AppRoot() {
                     onAuthSuccess = {}
                 )
             } else {
-                // STAGE 2: Post-Login Real-Time App Lock Check
                 val locked = !gateAdminUnlocked &&
                     !prefsState.adminUnlockedLocally &&
                     prefsState.cachedLockMode != "NONE" &&
@@ -336,7 +337,79 @@ fun AppRoot() {
                         }
                     )
                 } else {
-                    AuthScreen(onAuthSuccess = {})
+                    AuthScreen(
+                        existingSession = prefsState.authSession,
+                        onRegisterStudent = { fullName, username, mobile, secCode, secretCode, targetYear, onResult ->
+                            scope.launch {
+                                val now = System.currentTimeMillis()
+                                localPrefs.saveAuthSession(
+                                    LocalAuthSession(
+                                        isLoggedIn = true,
+                                        userId = "guest_${username.ifBlank { "user" }}",
+                                        fullName = fullName,
+                                        username = username,
+                                        mobile = mobile,
+                                        securityCode = secCode,
+                                        secretCode = secretCode,
+                                        targetYear = targetYear,
+                                        registeredAtMillis = now
+                                    )
+                                )
+                                onResult(Result.success(Unit))
+                            }
+                        },
+                        onLoginStudent = { identifier, secCode, onResult ->
+                            scope.launch {
+                                val saved: LocalAuthSession = localPrefs.prefsFlow.first().authSession
+                                val ok = saved.username.isNotBlank() &&
+                                    (saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier) &&
+                                    saved.securityCode == secCode
+                                if (ok) {
+                                    localPrefs.saveAuthSession(saved.copy(isLoggedIn = true))
+                                    onResult(Result.success(Unit))
+                                } else {
+                                    onResult(Result.failure(IllegalArgumentException("गलत Username/Mobile या Security Code!")))
+                                }
+                            }
+                        },
+                        onResetSingleCode = { identifier, resetSecurity, knownOther, newCode, onResult ->
+                            scope.launch {
+                                val saved: LocalAuthSession = localPrefs.prefsFlow.first().authSession
+                                val idOk = saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier
+                                if (!idOk || newCode.length < 4) {
+                                    onResult(Result.failure(IllegalArgumentException("विवरण जाँचें या कम से कम 4 अक्षर का नया कोड डालें।")))
+                                    return@launch
+                                }
+                                if (resetSecurity) {
+                                    if (knownOther != saved.secretCode) {
+                                        onResult(Result.failure(IllegalArgumentException("गलत Secret Code!")))
+                                    } else {
+                                        localPrefs.updateSessionCodes(newCode, saved.secretCode)
+                                        onResult(Result.success(Unit))
+                                    }
+                                } else {
+                                    if (knownOther != saved.securityCode) {
+                                        onResult(Result.failure(IllegalArgumentException("गलत Security Code!")))
+                                    } else {
+                                        localPrefs.updateSessionCodes(saved.securityCode, newCode)
+                                        onResult(Result.success(Unit))
+                                    }
+                                }
+                            }
+                        },
+                        onSubmitEmergencyRecovery = { _, _, _, onDone ->
+                            onDone("🚨 Recovery विवरण Emergency Box हेतु तैयार किया गया है।")
+                        },
+                        onAdminPinUnlock = { pin ->
+                            val ok = pin.trim().equals("DINU@2027", ignoreCase = true)
+                            if (ok) {
+                                gateAdminUnlocked = true
+                                scope.launch { localPrefs.setAdminUnlocked(true) }
+                            }
+                            ok
+                        },
+                        onAuthSuccess = {}
+                    )
                 }
             }
         }
@@ -1162,19 +1235,28 @@ fun AuthenticatedDinuApp(
                                 onShowMessage = { msg -> vm.showToast(msg) }
                             )
 
-                            SubScreen.VISUAL_LAB -> VisualLabAndAnalyticsScreen(
-                                profile = profile,
-                                prefs = prefs,
-                                mistakes = mistakes,
-                                eyeGuardRemainingSec = eyeGuardSec,
-                                onToggleEyeGuard = { vm.setEyeGuard(it) },
-                                onPracticeWeakRoot = { root ->
-                                    vm.startCustomPaper(null, 10, "Root Booster: $root")
-                                }
+                            SubScreen.VISUAL_LAB -> VisualLab3DScreen(
+                                isAdmin = isAdminActive,
+                                privateVaultRefs = privateVaultRefs,
+                                onSave3DToPrivateVault = { item3d ->
+                                    vm.toggleOrSaveToPrivateVault(
+                                        sourceType = "3D Model",
+                                        sourceRefId = "3d_${item3d.id}",
+                                        title = item3d.title,
+                                        content = item3d.descriptionHindi,
+                                        explanation = "${item3d.ncertRef} • ${item3d.sourceType.label}",
+                                        tags = "${item3d.subjectName}, ${item3d.chapterName}, ${item3d.topicName}, 3D Library"
+                                    )
+                                },
+                                onGenerateAi3DModel = { subj, chap, topic, pmt, cb ->
+                                    vm.generateAi3DModelAsset(subj, chap, topic, pmt, cb)
+                                },
+                                onBackHome = { vm.navigateHome() },
+                                onShowToast = { vm.showToast(it) }
                             )
 
-                            SubScreen.STEALTH_NCERT -> StealthNcertScreen(
-                                onResumeDinuApp = { vm.navigateBackOneStep() }
+                            SubScreen.STEALTH_NCERT -> StealthNcertReaderScreen(
+                                onExitStealth = { vm.navigateBackOneStep() }
                             )
 
                             SubScreen.SECRET_ROOM_DETAIL -> {
@@ -1411,7 +1493,6 @@ fun AuthenticatedDinuApp(
                     }
                 }
 
-                // Draggable Floating DINU AI Button
                 if (subScreen != SubScreen.QUIZ_OMR && subScreen != SubScreen.SECRET_ROOM_DETAIL) {
                     FloatingActionButton(
                         onClick = { showDinuAiSheet = true },
@@ -1454,14 +1535,12 @@ fun AuthenticatedDinuApp(
                     }
                 }
 
-                // Dynamic Anti-Piracy Watermark
                 AntiPiracyWatermarkOverlay(
                     enabled = prefs.watermarkEnabled,
                     username = profile?.username ?: "aspirant",
                     mobile = security?.mobileNumber ?: "NEET2027"
                 )
 
-                // Real-Time App Lock Gate (enforced for non-admins when Admin turns lock ON)
                 val cfg = appConfig
                 val lockActive = cfg != null && cfg.lockMode != "NONE" && !isAdminActive &&
                     prefs.unlockedAccessKey != cfg.activeAccessKey
@@ -1475,7 +1554,6 @@ fun AuthenticatedDinuApp(
             }
         }
 
-        // Modals & Bottom Sheets
         if (showDinuAiSheet) {
             DinuAiBottomSheet(
                 aiState = aiState,
