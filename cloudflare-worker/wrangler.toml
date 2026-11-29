@@ -1,0 +1,24 @@
+name = "dinu-neet-2027-worker"
+main = "src/index.ts"
+compatibility_date = "2025-10-01"
+
+[vars]
+ENVIRONMENT = "production"
+MEDIA_TTL_MS = "90000"
+
+# Configure D1 Database (5 GB SQL for 200,000+ MCQs, versions & bounty reports)
+[[d1_databases]]
+binding = "DB"
+database_name = "dinu_neet_2027_vault"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Configure R2 Bucket (10 GB Storage for WebP diagrams, PDFs & 90s ephemeral chat media)
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "dinu-neet-media-vault"
+
+# Cron Trigger: Runs every minute to purge expired 90-second Secret Chat media from R2 + D1
+[triggers]
+crons = ["* * * * *"]
+
+# Store secrets via `wrangler secret put ADMIN_API_SECRET` and `wrangler secret put WORKER_AUTH_SECRET`

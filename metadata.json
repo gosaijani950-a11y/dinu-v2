@@ -1,0 +1,8 @@
+{
+  "name": "Dinu NEET",
+  "description": "DINU NEET 2027 ultra-advanced medical entrance prep suite with Firebase AI Logic tutor, live OMR and 4D CBT simulator, FSRS active recall, Shield Leagues, Secret Study Rooms, and Admin Command Center.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

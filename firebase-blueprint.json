@@ -1,0 +1,305 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Student learning profile, streak, shield tier, and monthly protectors (non-PII).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID" },
+        "username": { "type": "string", "description": "Display handle without @ prefix" },
+        "fullName": { "type": "string", "description": "Student full name" },
+        "shieldTier": { "type": "string", "enum": ["BRONZE", "SILVER", "GOLD", "PLATINUM", "DIAMOND", "AIIMS_ELITE"] },
+        "shieldProtectorsLeft": { "type": "integer", "description": "Remaining monthly shield protectors" },
+        "streakDays": { "type": "integer", "description": "Active daily streak count" },
+        "totalPoints": { "type": "integer", "description": "Net NEET arena points" },
+        "totalCorrect": { "type": "integer", "description": "Cumulative correct answers" },
+        "totalWrong": { "type": "integer", "description": "Cumulative wrong answers" },
+        "squadId": { "type": "string", "description": "Optional joined squad document ID" },
+        "examTarget": { "type": "string", "enum": ["NEET_2027"] },
+        "presenceOnline": { "type": "boolean", "description": "Live online presence flag" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "fullName", "shieldTier", "shieldProtectorsLeft", "streakDays", "totalPoints", "totalCorrect", "totalWrong", "examTarget", "presenceOnline", "createdAt", "updatedAt"]
+    },
+    "UserPrivateSecurity": {
+      "title": "UserPrivateSecurity",
+      "description": "Isolated PII and Dual-Code Security credentials readable/writable only by owner or admin.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "email": { "type": "string" },
+        "mobileNumber": { "type": "string" },
+        "securityCode": { "type": "string" },
+        "secretCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "securityCode", "secretCode", "createdAt", "updatedAt"]
+    },
+    "QuizActivityLog": {
+      "title": "QuizActivityLog",
+      "description": "Lightweight 30-day leaderboard activity log per submitted quiz or drill.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "squadId": { "type": "string" },
+        "squadName": { "type": "string" },
+        "shieldTier": { "type": "string" },
+        "correctCount": { "type": "integer" },
+        "wrongCount": { "type": "integer" },
+        "scoreDelta": { "type": "integer" },
+        "examTarget": { "type": "string", "enum": ["NEET_2027"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "shieldTier", "correctCount", "wrongCount", "scoreDelta", "examTarget", "createdAt"]
+    },
+    "Squad": {
+      "title": "Squad",
+      "description": "5-10 student study squad for Group Leaderboard battles.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "inviteCode": { "type": "string" },
+        "leaderUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "totalScore": { "type": "integer" },
+        "totalCorrect": { "type": "integer" },
+        "totalAttempts": { "type": "integer" },
+        "examTarget": { "type": "string", "enum": ["NEET_2027"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "inviteCode", "leaderUid", "memberUids", "totalScore", "totalCorrect", "totalAttempts", "examTarget", "createdAt", "updatedAt"]
+    },
+    "DuelMatch": {
+      "title": "DuelMatch",
+      "description": "1v1 Live Quiz Duel match between two NEET aspirants.",
+      "type": "object",
+      "properties": {
+        "hostUid": { "type": "string" },
+        "hostName": { "type": "string" },
+        "guestUid": { "type": "string" },
+        "guestName": { "type": "string" },
+        "participantUids": { "type": "array" },
+        "topic": { "type": "string" },
+        "status": { "type": "string", "enum": ["WAITING", "ACTIVE", "FINISHED"] },
+        "hostScore": { "type": "integer" },
+        "guestScore": { "type": "integer" },
+        "winnerUid": { "type": "string" },
+        "examTarget": { "type": "string", "enum": ["NEET_2027"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostUid", "hostName", "participantUids", "topic", "status", "hostScore", "guestScore", "examTarget", "createdAt", "updatedAt"]
+    },
+    "CommunityMessage": {
+      "title": "CommunityMessage",
+      "description": "Global NEET 2027 Student Community chat message with @dinu AI support.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "shieldTier": { "type": "string" },
+        "text": { "type": "string" },
+        "roomTag": { "type": "string", "enum": ["NEET_2027_GLOBAL"] },
+        "aiGenerated": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "shieldTier", "text", "roomTag", "aiGenerated", "createdAt"]
+    },
+    "SecretRoom": {
+      "title": "SecretRoom",
+      "description": "1-on-1 Secret Chat or Pomodoro Co-Study Pod room.",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string" },
+        "title": { "type": "string" },
+        "creatorUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "roomMode": { "type": "string", "enum": ["SECRET_CHAT", "POMODORO_POD"] },
+        "typingUid": { "type": "string" },
+        "pomodoroEndsAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomCode", "title", "creatorUid", "memberUids", "roomMode", "createdAt", "updatedAt"]
+    },
+    "SecretMessage": {
+      "title": "SecretMessage",
+      "description": "Ephemeral self-destructing message inside a SecretRoom.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "text": { "type": "string" },
+        "replyPreview": { "type": "string" },
+        "commandTag": { "type": "string" },
+        "ttlSeconds": { "type": "integer" },
+        "expiresAtMillis": { "type": "integer" },
+        "seenByUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "senderName", "memberUids", "text", "ttlSeconds", "expiresAtMillis", "seenByUids", "createdAt"]
+    },
+    "QuestionReport": {
+      "title": "QuestionReport",
+      "description": "Smart Question Reporting and Error-Bounty submission.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "questionId": { "type": "string" },
+        "questionPreview": { "type": "string" },
+        "reason": { "type": "string" },
+        "note": { "type": "string" },
+        "status": { "type": "string", "enum": ["OPEN", "RESOLVED"] },
+        "examTarget": { "type": "string", "enum": ["NEET_2027"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "questionId", "questionPreview", "reason", "status", "examTarget", "createdAt", "updatedAt"]
+    },
+    "EmergencyTicket": {
+      "title": "EmergencyTicket",
+      "description": "High-priority Forgot Both Dual-Code recovery ticket for Admin Emergency Box.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "fullName": { "type": "string" },
+        "username": { "type": "string" },
+        "mobileNumber": { "type": "string" },
+        "streakDays": { "type": "integer" },
+        "shieldTier": { "type": "string" },
+        "status": { "type": "string", "enum": ["OPEN", "RESOLVED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "fullName", "username", "mobileNumber", "streakDays", "shieldTier", "status", "createdAt"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Admin-managed real-time app lock and smart access key settings.",
+      "type": "object",
+      "properties": {
+        "lockMode": { "type": "string", "enum": ["NONE", "ALL", "NEW_ONLY", "OLD_ONLY"] },
+        "activeAccessKey": { "type": "string" },
+        "keyExpiresAtMillis": { "type": "integer" },
+        "announcement": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lockMode", "activeAccessKey", "keyExpiresAtMillis", "updatedBy", "updatedAt"]
+    },
+    "AppUiTapConfig": {
+      "title": "AppUiTapConfig",
+      "description": "Admin-editable 1/2/3-tap action bindings for every header icon in TopCommandBar.",
+      "type": "object",
+      "properties": {
+        "bindings": { "type": "object", "description": "Map of HeaderIconId to {tap1, tap2, tap3} HeaderTapAction keys" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bindings", "updatedBy", "updatedAt"]
+    },
+    "PublishedQuizModule": {
+      "title": "PublishedQuizModule",
+      "description": "Admin-published quiz/study modules synced to all NEET 2027 students with version numbers.",
+      "type": "object",
+      "properties": {
+        "moduleId": { "type": "string" },
+        "title": { "type": "string" },
+        "subject": { "type": "string" },
+        "chapter": { "type": "string" },
+        "versionNumber": { "type": "integer" },
+        "questionCount": { "type": "integer" },
+        "questionsJson": { "type": "string" },
+        "publishedBy": { "type": "string" },
+        "examTarget": { "type": "string", "enum": ["NEET_2027"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["moduleId", "title", "subject", "chapter", "versionNumber", "questionCount", "questionsJson", "publishedBy", "examTarget", "createdAt", "updatedAt"]
+    },
+    "SubAdminAccount": {
+      "title": "SubAdminAccount",
+      "description": "Granular Sub-Admin access keys and 6 permission switches managed by Master Admin.",
+      "type": "object",
+      "properties": {
+        "subAdminId": { "type": "string" },
+        "name": { "type": "string" },
+        "handleOrEmail": { "type": "string" },
+        "accessKey": { "type": "string" },
+        "resolveReports": { "type": "boolean" },
+        "publishContent": { "type": "boolean" },
+        "editUserCodes": { "type": "boolean" },
+        "manageAppLock": { "type": "boolean" },
+        "manageEmergencyBox": { "type": "boolean" },
+        "manageSquads": { "type": "boolean" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["subAdminId", "name", "handleOrEmail", "accessKey", "resolveReports", "publishContent", "editUserCodes", "manageAppLock", "manageEmergencyBox", "manageSquads", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Student public/non-PII profile and shield progression"
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateSecurity" },
+      "description": "Isolated PII and dual-code recovery credentials"
+    },
+    "/quiz_activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/QuizActivityLog" },
+      "description": "30-day leaderboard activity logs for Solo and Squad rankings"
+    },
+    "/squads/{squadId}": {
+      "schema": { "$ref": "#/entities/Squad" },
+      "description": "Study squads for Group Leaderboard battles"
+    },
+    "/duels/{duelId}": {
+      "schema": { "$ref": "#/entities/DuelMatch" },
+      "description": "1v1 Live Quiz Duel rooms"
+    },
+    "/community_messages/{msgId}": {
+      "schema": { "$ref": "#/entities/CommunityMessage" },
+      "description": "Global NEET 2027 Student Community doubt messages"
+    },
+    "/secret_rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/SecretRoom" },
+      "description": "1-on-1 Secret Chat and Pomodoro Study Pod rooms"
+    },
+    "/secret_rooms/{roomId}/messages/{msgId}": {
+      "schema": { "$ref": "#/entities/SecretMessage" },
+      "description": "Self-destructing messages inside a secret room"
+    },
+    "/question_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/QuestionReport" },
+      "description": "Smart Question Reporting and Error-Bounty tickets"
+    },
+    "/emergency_tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/EmergencyTicket" },
+      "description": "High-priority Forgot Both dual-code recovery tickets"
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Admin-controlled app lock and smart access keys"
+    },
+    "/app_ui_tap_config/{configId}": {
+      "schema": { "$ref": "#/entities/AppUiTapConfig" },
+      "description": "Admin-controlled 1-tap, 2-tap, and 3-tap action bindings for TopCommandBar icons"
+    },
+    "/published_modules/{moduleId}": {
+      "schema": { "$ref": "#/entities/PublishedQuizModule" },
+      "description": "Admin-published quiz modules synced to students"
+    },
+    "/sub_admins/{subAdminId}": {
+      "schema": { "$ref": "#/entities/SubAdminAccount" },
+      "description": "Master-admin managed sub-admins with 6 granular permissions"
+    }
+  }
+}

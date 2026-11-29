@@ -1,0 +1,496 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened global primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        ('email_verified' in request.auth.token &&
+         request.auth.token.email_verified == true &&
+         'email' in request.auth.token &&
+         request.auth.token.email == 'gosaijani950@gmail.com') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // 3. Entity validation blueprints (Anti-Update-Gap)
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.username is string && data.username.size() >= 2 && data.username.size() <= 40 &&
+             data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 80 &&
+             data.shieldTier in ['BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND', 'AIIMS_ELITE'] &&
+             data.shieldProtectorsLeft is int && data.shieldProtectorsLeft >= 0 && data.shieldProtectorsLeft <= 20 &&
+             data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 3650 &&
+             data.totalPoints is int && data.totalPoints >= 0 && data.totalPoints <= 10000000 &&
+             data.totalCorrect is int && data.totalCorrect >= 0 && data.totalCorrect <= 1000000 &&
+             data.totalWrong is int && data.totalWrong >= 0 && data.totalWrong <= 1000000 &&
+             data.examTarget == 'NEET_2027' &&
+             data.presenceOnline is bool &&
+             (!('squadId' in data) || (data.squadId is string && data.squadId.size() <= 128));
+    }
+
+    function isValidUserPrivateSecurity(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.securityCode is string && data.securityCode.size() >= 4 && data.securityCode.size() <= 32 &&
+             data.secretCode is string && data.secretCode.size() >= 4 && data.secretCode.size() <= 32 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+             (!('mobileNumber' in data) || (data.mobileNumber is string && data.mobileNumber.size() <= 32));
+    }
+
+    function isValidQuizActivityLog(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.username is string && data.username.size() >= 2 && data.username.size() <= 40 &&
+             data.shieldTier in ['BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND', 'AIIMS_ELITE'] &&
+             data.correctCount is int && data.correctCount >= 0 && data.correctCount <= 300 &&
+             data.wrongCount is int && data.wrongCount >= 0 && data.wrongCount <= 300 &&
+             data.scoreDelta is int && data.scoreDelta >= -300 && data.scoreDelta <= 1200 &&
+             data.examTarget == 'NEET_2027' &&
+             (!('squadId' in data) || (data.squadId is string && data.squadId.size() <= 128)) &&
+             (!('squadName' in data) || (data.squadName is string && data.squadName.size() <= 80));
+    }
+
+    function isValidSquad(data) {
+      return data.name is string && data.name.size() >= 2 && data.name.size() <= 60 &&
+             data.inviteCode is string && data.inviteCode.size() >= 4 && data.inviteCode.size() <= 20 &&
+             data.leaderUid is string && data.leaderUid.size() >= 1 && data.leaderUid.size() <= 128 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 10 &&
+             data.memberUids[0] is string &&
+             data.totalScore is int && data.totalScore >= 0 && data.totalScore <= 100000000 &&
+             data.totalCorrect is int && data.totalCorrect >= 0 && data.totalCorrect <= 10000000 &&
+             data.totalAttempts is int && data.totalAttempts >= 0 && data.totalAttempts <= 10000000 &&
+             data.examTarget == 'NEET_2027';
+    }
+
+    function isValidDuelMatch(data) {
+      return data.hostUid is string && data.hostUid.size() >= 1 && data.hostUid.size() <= 128 &&
+             data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 60 &&
+             data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 2 &&
+             data.participantUids[0] is string &&
+             data.topic is string && data.topic.size() >= 2 && data.topic.size() <= 80 &&
+             data.status in ['WAITING', 'ACTIVE', 'FINISHED'] &&
+             data.hostScore is int && data.hostScore >= -200 && data.hostScore <= 1000 &&
+             data.guestScore is int && data.guestScore >= -200 && data.guestScore <= 1000 &&
+             data.examTarget == 'NEET_2027' &&
+             (!('guestUid' in data) || (data.guestUid is string && data.guestUid.size() <= 128)) &&
+             (!('guestName' in data) || (data.guestName is string && data.guestName.size() <= 60)) &&
+             (!('winnerUid' in data) || (data.winnerUid is string && data.winnerUid.size() <= 128));
+    }
+
+    function isValidCommunityMessage(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.username is string && data.username.size() >= 2 && data.username.size() <= 40 &&
+             data.shieldTier in ['BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND', 'AIIMS_ELITE'] &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
+             data.roomTag == 'NEET_2027_GLOBAL' &&
+             data.aiGenerated is bool;
+    }
+
+    function isValidSecretRoom(data) {
+      return data.roomCode is string && data.roomCode.size() >= 4 && data.roomCode.size() <= 24 &&
+             data.title is string && data.title.size() >= 2 && data.title.size() <= 80 &&
+             data.creatorUid is string && data.creatorUid.size() >= 1 && data.creatorUid.size() <= 128 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 10 &&
+             data.memberUids[0] is string &&
+             data.roomMode in ['SECRET_CHAT', 'POMODORO_POD'] &&
+             (!('typingUid' in data) || (data.typingUid is string && data.typingUid.size() <= 128)) &&
+             (!('pomodoroEndsAtMillis' in data) || (data.pomodoroEndsAtMillis is int && data.pomodoroEndsAtMillis >= 0));
+    }
+
+    function isValidSecretMessage(data) {
+      return data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 10 &&
+             data.memberUids[0] is string &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
+             data.ttlSeconds is int && data.ttlSeconds >= 10 && data.ttlSeconds <= 86400 &&
+             data.expiresAtMillis is int && data.expiresAtMillis > 0 &&
+             data.seenByUids is list && data.seenByUids.size() <= 10 &&
+             (data.seenByUids.size() == 0 || data.seenByUids[0] is string) &&
+             (!('replyPreview' in data) || (data.replyPreview is string && data.replyPreview.size() <= 200)) &&
+             (!('commandTag' in data) || (data.commandTag is string && data.commandTag.size() <= 40)) &&
+             (!('mediaType' in data) || (data.mediaType is string && data.mediaType.size() <= 16)) &&
+             (!('mediaId' in data) || (data.mediaId is string && data.mediaId.size() <= 128)) &&
+             (!('mediaExpiresAtMillis' in data) || (data.mediaExpiresAtMillis is int && data.mediaExpiresAtMillis >= 0));
+    }
+
+    function isValidQuestionReport(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.username is string && data.username.size() >= 2 && data.username.size() <= 40 &&
+             data.questionId is string && data.questionId.size() >= 1 && data.questionId.size() <= 128 &&
+             data.questionPreview is string && data.questionPreview.size() >= 1 && data.questionPreview.size() <= 300 &&
+             data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 120 &&
+             data.status in ['OPEN', 'RESOLVED'] &&
+             data.examTarget == 'NEET_2027' &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 500));
+    }
+
+    function isValidEmergencyTicket(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 80 &&
+             data.username is string && data.username.size() >= 2 && data.username.size() <= 40 &&
+             data.mobileNumber is string && data.mobileNumber.size() >= 4 && data.mobileNumber.size() <= 32 &&
+             data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 3650 &&
+             data.shieldTier in ['BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND', 'AIIMS_ELITE'] &&
+             data.status in ['OPEN', 'RESOLVED'] &&
+             (!('securityCode' in data) || (data.securityCode is string && data.securityCode.size() <= 32)) &&
+             (!('secretCode' in data) || (data.secretCode is string && data.secretCode.size() <= 32));
+    }
+
+    function isValidAppConfig(data) {
+      return data.lockMode in ['NONE', 'ALL', 'NEW_ONLY', 'OLD_ONLY'] &&
+             data.activeAccessKey is string && data.activeAccessKey.size() >= 5 && data.activeAccessKey.size() <= 11 &&
+             data.keyExpiresAtMillis is int && data.keyExpiresAtMillis >= 0 &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+             (!('keyType' in data) || data.keyType in ['UNLIMITED', 'LIMITED_USE']) &&
+             (!('usesRemaining' in data) || (data.usesRemaining is int && data.usesRemaining >= 0)) &&
+             (!('announcement' in data) || (data.announcement is string && data.announcement.size() <= 300));
+    }
+
+    function isValidAppUiTapConfig(data) {
+      return data.bindings is map && data.bindings.size() >= 1 && data.bindings.size() <= 16 &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+    }
+
+    function isValidPublishedModule(data) {
+      return data.moduleId is string && data.moduleId.size() >= 1 && data.moduleId.size() <= 128 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 32 &&
+             data.chapter is string && data.chapter.size() >= 1 && data.chapter.size() <= 128 &&
+             data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 100000 &&
+             data.questionCount is int && data.questionCount >= 1 && data.questionCount <= 500 &&
+             data.questionsJson is string && data.questionsJson.size() >= 2 && data.questionsJson.size() <= 900000 &&
+             data.publishedBy is string && data.publishedBy.size() >= 1 && data.publishedBy.size() <= 128 &&
+             data.examTarget == 'NEET_2027';
+    }
+
+    function isValidSubAdminAccount(data) {
+      return data.subAdminId is string && data.subAdminId.size() >= 1 && data.subAdminId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.handleOrEmail is string && data.handleOrEmail.size() >= 2 && data.handleOrEmail.size() <= 160 &&
+             data.accessKey is string && data.accessKey.size() >= 4 && data.accessKey.size() <= 32 &&
+             data.resolveReports is bool &&
+             data.publishContent is bool &&
+             data.editUserCodes is bool &&
+             data.manageAppLock is bool &&
+             data.manageEmergencyBox is bool &&
+             data.manageSquads is bool &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+    }
+
+    // 4. Collection rules
+
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(adminUid);
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'username', 'fullName', 'shieldTier', 'shieldProtectorsLeft', 'streakDays', 'totalPoints', 'totalCorrect', 'totalWrong', 'examTarget', 'presenceOnline', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'fullName', 'shieldTier', 'shieldProtectorsLeft', 'streakDays', 'totalPoints', 'totalCorrect', 'totalWrong', 'squadId', 'examTarget', 'presenceOnline', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() && isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) && (
+                         isAdmin() || (
+                           request.auth.uid == userId &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['username', 'fullName', 'shieldTier', 'shieldProtectorsLeft', 'streakDays', 'totalPoints', 'totalCorrect', 'totalWrong', 'squadId', 'presenceOnline', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+
+      match /private/{docId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(docId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+
+        allow create: if isSignedIn() && isValidId(userId) && isValidId(docId) &&
+                         request.auth.uid == userId &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'securityCode', 'secretCode', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'email', 'mobileNumber', 'securityCode', 'secretCode', 'createdAt', 'updatedAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidUserPrivateSecurity(incoming());
+
+        allow update: if isSignedIn() && isValidId(userId) && isValidId(docId) &&
+                         isValidUserPrivateSecurity(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) && (
+                           isAdmin() || (
+                             request.auth.uid == userId &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['email', 'mobileNumber', 'securityCode', 'secretCode', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(docId) && (request.auth.uid == userId || isAdmin());
+      }
+    }
+
+    match /quiz_activity_logs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && (resource.data.userId == request.auth.uid || resource.data.examTarget == 'NEET_2027');
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.examTarget == 'NEET_2027');
+
+      allow create: if isSignedIn() && isValidId(logId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'username', 'shieldTier', 'correctCount', 'wrongCount', 'scoreDelta', 'examTarget', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'squadId', 'squadName', 'shieldTier', 'correctCount', 'wrongCount', 'scoreDelta', 'examTarget', 'createdAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidQuizActivityLog(incoming());
+
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(logId) && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /squads/{squadId} {
+      allow get: if isSignedIn() && isValidId(squadId);
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.memberUids || resource.data.examTarget == 'NEET_2027');
+
+      allow create: if isSignedIn() && isValidId(squadId) &&
+                       incoming().leaderUid == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       incoming().keys().hasAll(['name', 'inviteCode', 'leaderUid', 'memberUids', 'totalScore', 'totalCorrect', 'totalAttempts', 'examTarget', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['name', 'inviteCode', 'leaderUid', 'memberUids', 'totalScore', 'totalCorrect', 'totalAttempts', 'examTarget', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidSquad(incoming());
+
+      allow update: if isSignedIn() && isValidId(squadId) &&
+                       isValidSquad(incoming()) &&
+                       incoming().leaderUid == existing().leaderUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) && (
+                         isAdmin() ||
+                         (request.auth.uid in existing().memberUids && incoming().diff(existing()).affectedKeys().hasOnly(['totalScore', 'totalCorrect', 'totalAttempts', 'memberUids', 'updatedAt'])) ||
+                         (!(request.auth.uid in existing().memberUids) && request.auth.uid in incoming().memberUids && incoming().memberUids.size() == existing().memberUids.size() + 1 && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(squadId) && (existing().leaderUid == request.auth.uid || isAdmin());
+    }
+
+    match /duels/{duelId} {
+      allow get: if isSignedIn() && isValidId(duelId);
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.participantUids || resource.data.status == 'WAITING');
+
+      allow create: if isSignedIn() && isValidId(duelId) &&
+                       incoming().hostUid == request.auth.uid &&
+                       request.auth.uid in incoming().participantUids &&
+                       incoming().status == 'WAITING' &&
+                       incoming().keys().hasAll(['hostUid', 'hostName', 'participantUids', 'topic', 'status', 'hostScore', 'guestScore', 'examTarget', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['hostUid', 'hostName', 'guestUid', 'guestName', 'participantUids', 'topic', 'status', 'hostScore', 'guestScore', 'winnerUid', 'examTarget', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidDuelMatch(incoming());
+
+      allow update: if isSignedIn() && isValidId(duelId) &&
+                       isValidDuelMatch(incoming()) &&
+                       incoming().hostUid == existing().hostUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) && (
+                         isAdmin() ||
+                         (existing().status == 'WAITING' && incoming().status == 'ACTIVE' && request.auth.uid in incoming().participantUids && incoming().diff(existing()).affectedKeys().hasOnly(['guestUid', 'guestName', 'participantUids', 'status', 'updatedAt'])) ||
+                         (existing().status == 'ACTIVE' && request.auth.uid in existing().participantUids && incoming().diff(existing()).affectedKeys().hasOnly(['hostScore', 'guestScore', 'status', 'winnerUid', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(duelId) && (existing().hostUid == request.auth.uid || isAdmin());
+    }
+
+    match /community_messages/{msgId} {
+      allow get: if isSignedIn() && isValidId(msgId) && resource.data.roomTag == 'NEET_2027_GLOBAL';
+      allow list: if isSignedIn() && resource.data.roomTag == 'NEET_2027_GLOBAL';
+
+      allow create: if isSignedIn() && isValidId(msgId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'username', 'shieldTier', 'text', 'roomTag', 'aiGenerated', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'shieldTier', 'text', 'roomTag', 'aiGenerated', 'createdAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidCommunityMessage(incoming());
+
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(msgId) && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /secret_rooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId);
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.memberUids || resource.data.roomMode == 'POMODORO_POD');
+
+      allow create: if isSignedIn() && isValidId(roomId) &&
+                       incoming().creatorUid == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       incoming().keys().hasAll(['roomCode', 'title', 'creatorUid', 'memberUids', 'roomMode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['roomCode', 'title', 'creatorUid', 'memberUids', 'roomMode', 'typingUid', 'pomodoroEndsAtMillis', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidSecretRoom(incoming());
+
+      allow update: if isSignedIn() && isValidId(roomId) &&
+                       isValidSecretRoom(incoming()) &&
+                       incoming().creatorUid == existing().creatorUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) && (
+                         isAdmin() ||
+                         (request.auth.uid in existing().memberUids && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'memberUids', 'typingUid', 'pomodoroEndsAtMillis', 'updatedAt'])) ||
+                         (!(request.auth.uid in existing().memberUids) && request.auth.uid in incoming().memberUids && incoming().memberUids.size() == existing().memberUids.size() + 1 && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(roomId) && (existing().creatorUid == request.auth.uid || isAdmin());
+
+      match /messages/{msgId} {
+        allow get: if isSignedIn() && isValidId(roomId) && isValidId(msgId) && request.auth.uid in resource.data.memberUids;
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+        allow create: if isSignedIn() && isValidId(roomId) && isValidId(msgId) &&
+                         incoming().senderId == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         incoming().keys().hasAll(['senderId', 'senderName', 'memberUids', 'text', 'ttlSeconds', 'expiresAtMillis', 'seenByUids', 'createdAt']) &&
+                         incoming().keys().hasOnly(['senderId', 'senderName', 'memberUids', 'text', 'replyPreview', 'commandTag', 'mediaType', 'mediaId', 'mediaExpiresAtMillis', 'ttlSeconds', 'expiresAtMillis', 'seenByUids', 'createdAt']) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidSecretMessage(incoming()) &&
+                         exists(/databases/$(database)/documents/secret_rooms/$(roomId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/secret_rooms/$(roomId)).data.memberUids;
+
+        allow update: if isSignedIn() && isValidId(roomId) && isValidId(msgId) &&
+                         isValidSecretMessage(incoming()) &&
+                         incoming().senderId == existing().senderId &&
+                         incoming().createdAt == existing().createdAt &&
+                         request.auth.uid in existing().memberUids &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['seenByUids']);
+
+        allow delete: if isSignedIn() && isValidId(roomId) && isValidId(msgId) &&
+                         (resource.data.senderId == request.auth.uid || request.auth.uid in resource.data.memberUids || isAdmin());
+      }
+    }
+
+    match /question_reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() && isValidId(reportId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'OPEN' &&
+                       incoming().keys().hasAll(['userId', 'username', 'questionId', 'questionPreview', 'reason', 'status', 'examTarget', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'questionId', 'questionPreview', 'reason', 'note', 'status', 'examTarget', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidQuestionReport(incoming());
+
+      allow update: if isAdmin() && isValidId(reportId) &&
+                       isValidQuestionReport(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt);
+
+      allow delete: if isSignedIn() && isValidId(reportId) && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    match /emergency_tickets/{ticketId} {
+      allow get: if isSignedIn() && isValidId(ticketId) && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() && isValidId(ticketId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'OPEN' &&
+                       incoming().keys().hasAll(['userId', 'fullName', 'username', 'mobileNumber', 'streakDays', 'shieldTier', 'status', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'fullName', 'username', 'mobileNumber', 'streakDays', 'shieldTier', 'securityCode', 'secretCode', 'status', 'createdAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidEmergencyTicket(incoming());
+
+      allow update: if isAdmin() && isValidId(ticketId) &&
+                       isValidEmergencyTicket(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt;
+
+      allow delete: if isAdmin() && isValidId(ticketId);
+    }
+
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && isValidId(configId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(configId) &&
+                               incoming().keys().hasAll(['lockMode', 'activeAccessKey', 'keyExpiresAtMillis', 'updatedBy', 'updatedAt']) &&
+                               incoming().keys().hasOnly(['lockMode', 'activeAccessKey', 'keyType', 'usesRemaining', 'keyExpiresAtMillis', 'announcement', 'updatedBy', 'updatedAt']) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               isValidAppConfig(incoming());
+      allow delete: if isAdmin() && isValidId(configId);
+    }
+
+    match /app_ui_tap_config/{configId} {
+      allow get: if isSignedIn() && isValidId(configId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(configId) &&
+                               incoming().keys().hasAll(['bindings', 'updatedBy', 'updatedAt']) &&
+                               incoming().keys().hasOnly(['bindings', 'updatedBy', 'updatedAt']) &&
+                               isValidTimestamp(incoming().updatedAt) &&
+                               isValidAppUiTapConfig(incoming());
+      allow delete: if isAdmin() && isValidId(configId);
+    }
+
+    match /published_modules/{moduleId} {
+      allow get: if isSignedIn() && isValidId(moduleId) && resource.data.examTarget == 'NEET_2027';
+      allow list: if isSignedIn() && resource.data.examTarget == 'NEET_2027';
+      allow create: if isAdmin() && isValidId(moduleId) &&
+                       incoming().keys().hasAll(['moduleId', 'title', 'subject', 'chapter', 'versionNumber', 'questionCount', 'questionsJson', 'publishedBy', 'examTarget', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['moduleId', 'title', 'subject', 'chapter', 'versionNumber', 'questionCount', 'questionsJson', 'publishedBy', 'examTarget', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidPublishedModule(incoming());
+      allow update: if isAdmin() && isValidId(moduleId) &&
+                       isValidPublishedModule(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(moduleId);
+    }
+
+    match /sub_admins/{subAdminId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(subAdminId) &&
+                       incoming().keys().hasAll(['subAdminId', 'name', 'handleOrEmail', 'accessKey', 'resolveReports', 'publishContent', 'editUserCodes', 'manageAppLock', 'manageEmergencyBox', 'manageSquads', 'createdBy', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['subAdminId', 'name', 'handleOrEmail', 'accessKey', 'resolveReports', 'publishContent', 'editUserCodes', 'manageAppLock', 'manageEmergencyBox', 'manageSquads', 'createdBy', 'createdAt', 'updatedAt']) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidSubAdminAccount(incoming());
+      allow update: if isAdmin() && isValidId(subAdminId) &&
+                       isValidSubAdminAccount(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if isAdmin() && isValidId(subAdminId);
+    }
+  }
+}
