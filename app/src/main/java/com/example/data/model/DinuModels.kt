@@ -157,6 +157,7 @@ enum class SubScreen {
     VIDEO_DOC_QUIZ,
     PRO_VAULT,
     VISUAL_LAB,
+    THREE_D_LIBRARY,
     STEALTH_NCERT,
     SECRET_ROOM_DETAIL,
     ADMIN_COMMAND,
@@ -209,7 +210,41 @@ data class AdminUserRow(
     val secretCode: String = "NEET27"
 )
 
-// --- Firestore Entities (All with defaults, @Keep, @IgnoreExtraProperties, @DocumentId) ---
+// --- Interactive 3D NEET Library Models ---
+
+enum class ThreeDSourceType(val label: String) {
+    PROCEDURAL("Built-in Interactive 3D"),
+    AI_GENERATED("AI Generated 3D"),
+    GLB_OR_CODE("3D File (.glb) / Custom Code"),
+    VIDEO_3D("3D Video Explainer"),
+    EXTERNAL_LINK("External 3D Viewer Link")
+}
+
+data class ThreeDTopicFolder(
+    val id: String,
+    val subjectName: String,
+    val chapterName: String,
+    val topicName: String,
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
+
+data class ThreeDModelItem(
+    val id: String,
+    val folderId: String,
+    val subjectName: String,
+    val chapterName: String,
+    val topicName: String,
+    val title: String,
+    val descriptionHindi: String,
+    val ncertRef: String,
+    val sourceType: ThreeDSourceType,
+    val presetKey: String = "",
+    val codeOrUrl: String = "",
+    val hotspotLabelsHindi: List<String> = emptyList(),
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
+
+// --- Cloud / Realtime Entities ---
 
 @Keep
 @IgnoreExtraProperties
@@ -311,7 +346,31 @@ data class CommunityMessage(
     val text: String = "",
     val roomTag: String = "NEET_2027_GLOBAL",
     val aiGenerated: Boolean = false,
+    val replyToId: String = "",
+    val replyToUsername: String = "",
+    val replyToPreview: String = "",
+    val isPinned: Boolean = false,
+    val mediaType: String = "", // "", PHOTO, VIDEO, PDF, VOICE
+    val mediaId: String = "",
+    val mediaSizeMb: Double = 0.0,
+    val mediaPurgeAtMillis: Long = 0L, // Compulsory 90s server purge for all media
+    val expiresAtMillis: Long = 0L, // Admin Global or User Personal self-destruct
+    val likedByUids: List<String> = emptyList(),
+    val reportedByUids: List<String> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class CommunitySettings(
+    @DocumentId val id: String = "global",
+    val isLocked: Boolean = false,
+    val globalSelfDestructEnabled: Boolean = false,
+    val globalSelfDestructSeconds: Long = 30L,
+    val slowModeSeconds: Int = 0,
+    val blockedCommunityUids: List<String> = emptyList(),
+    val updatedBy: String = "",
+    @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
 @Keep
@@ -415,6 +474,7 @@ enum class HeaderIconId(val label: String, val badge: String) {
 
 enum class HeaderTapAction(val label: String) {
     NONE("No Action"),
+    OPEN_3D_LIBRARY("Open Interactive 3D NEET Library"),
     SYNC_REFRESH("Sync & Refresh Cloud/Edge"),
     NAVIGATE_HOME("Jump to Home"),
     TOGGLE_THEME("Switch Dark ↔ Crisp Light"),
@@ -491,8 +551,8 @@ data class HeaderTapConfig(
     companion object {
         fun defaultBindings(): Map<HeaderIconId, HeaderIconTapBinding> = mapOf(
             HeaderIconId.LOGO to HeaderIconTapBinding(
-                tap1 = HeaderTapAction.SYNC_REFRESH,
-                tap2 = HeaderTapAction.OPEN_HIDDEN_VAULT_1,
+                tap1 = HeaderTapAction.OPEN_3D_LIBRARY,
+                tap2 = HeaderTapAction.SYNC_REFRESH,
                 tap3 = HeaderTapAction.OPEN_DIAGNOSTIC_INSPECTOR
             ),
             HeaderIconId.BRAND_DINU to HeaderIconTapBinding(
@@ -687,5 +747,3 @@ object NeetQuestionJsonCodec {
         }.getOrDefault(emptyList())
     }
 }
-
-
