@@ -29,6 +29,14 @@ sealed interface AiUiState {
     data class Error(val message: String) : AiUiState
 }
 
+data class GeneratedThreeDAsset(
+    val title: String,
+    val descriptionHindi: String,
+    val ncertRef: String,
+    val interactiveHtmlCode: String,
+    val hotspotLabelsHindi: List<String>
+)
+
 class DinuAiRepository {
 
     companion object {
@@ -159,20 +167,186 @@ class DinuAiRepository {
         }
     }
 
-    suspend fun generateCommunityDinuReply(doubtText: String): Result<String> {
+    /**
+     * Context-Aware @dinu Community AI:
+     * - Reads the latest 100–200 community messages for full conversation awareness
+     * - Addresses the exact asking @username directly
+     * - Pure Hindi Medium with unrestricted explanation depth
+     */
+    suspend fun generateCommunityDinuReply(
+        askingUsername: String,
+        doubtText: String,
+        recentMessagesContext: List<String> = emptyList()
+    ): Result<String> {
         return try {
-            val response = withTimeout(45_000L) {
-                generalModel.generateContent(
-                    "आप NEET 2027 Student Community में @dinu मेंटर हैं। 100% शुद्ध और त्रुटिरहित हिंदी माध्यम में (NCERT संदर्भ सहित, 140 शब्दों के भीतर) सटीक और उच्च-स्तरीय उत्तर दें: $doubtText"
-                )
+            val cleanHandle = askingUsername.trim().removePrefix("@").ifBlank { "Student" }
+            val historySnippet = if (recentMessagesContext.isNotEmpty()) {
+                "\n\nCommunity Chat Context (Latest ${recentMessagesContext.size} messages for reference):\n" +
+                    recentMessagesContext.takeLast(200).joinToString("\n")
+            } else {
+                ""
+            }
+
+            val fullPrompt = """
+                आप NEET 2027 Student Community के आधिकारिक '@dinu' AI मेंटर हैं।
+                अनिवार्य नियम:
+                1. अपना उत्तर सीधे '@$cleanHandle' को संबोधित करते हुए शुरू करें (उदा. "@$cleanHandle, आपके प्रश्न का विस्तृत उत्तर:")।
+                2. नीचे दिए गए पिछली 100–200 चैट मैसेजेस के संदर्भ (Context) को ध्यान से पढ़ें, ताकि यदि छात्र ने किसी पिछले प्रश्न या चर्चा का फॉलो-अप पूछा है तो सटीक उत्तर मिले।
+                3. 100% शुद्ध, त्रुटिरहित हिंदी माध्यम (Devanagari script) में सटीक NCERT संदर्भ, सूत्र एवं ट्रिक सहित संपूर्ण उत्तर दें (कोई शब्द सीमा नहीं है)।
+                
+                छात्र का प्रश्न (@$cleanHandle): $doubtText$historySnippet
+            """.trimIndent()
+
+            val response = withTimeout(65_000L) {
+                generalModel.generateContent(fullPrompt)
             }
             val text = response.text?.trim()
-            if (!text.isNullOrBlank()) Result.success(text)
-            else Result.failure(IllegalStateException("Empty @dinu reply"))
+            if (!text.isNullOrBlank()) {
+                val finalOutput = if (text.contains("@$cleanHandle", ignoreCase = true)) {
+                    text
+                } else {
+                    "@$cleanHandle\n$text"
+                }
+                Result.success(finalOutput)
+            } else {
+                Result.failure(IllegalStateException("Empty @dinu reply"))
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Community @dinu failed", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Admin "✨ AI Polish" Studio:
+     * Transforms raw PDFs, photos, documents, or pasted notes according to Admin's custom instruction prompt.
+     */
+    suspend fun polishStudyMaterialWithCustomPrompt(
+        sectionCategory: String,
+        subject: NeetSubject,
+        chapter: String,
+        topic: String,
+        customAdminPrompt: String,
+        rawText: String = "",
+        attachedImage: Bitmap? = null,
+        attachmentBytes: ByteArray? = null,
+        attachmentMimeType: String? = null
+    ): Result<String> {
+        return try {
+            val isTextAttachment = attachmentBytes != null &&
+                attachmentMimeType?.startsWith("text/", ignoreCase = true) == true
+            val extractedDocText = if (isTextAttachment && attachmentBytes != null) {
+                "\n\nUploaded Document Text:\n" + attachmentBytes.decodeToString().take(45_000)
+            } else {
+                ""
+            }
+            val safeInlineBytes = if (!isTextAttachment && attachmentBytes != null && attachmentBytes.size <= MAX_INLINE_BYTES) {
+                attachmentBytes
+            } else {
+                null
+            }
+
+            val polishInstruction = """
+                You are the Admin AI Content Polisher for DINU NEET 2027 ($sectionCategory).
+                Subject: ${subject.label} | Chapter: $chapter \vert{} Topic:$topic
+                
+                ADMIN CUSTOM POLISH INSTRUCTION:
+                ${customAdminPrompt.ifBlank { "इस सामग्री को अल्ट्रा-शॉर्ट, उच्च-उपज (High-Yield) बुलेट-पॉइंट NEET 2027 हिंदी नोट्स में बदलें।" }}
+                
+                STRICT OUTPUT RULES:
+                1. Write the ENTIRE polished output in 100% pure, typo-free Hindi Medium (Devanagari script), keeping chapter/scientific terms and formulas crystal clear.
+                2. Organize cleanly with numbered headings, crisp bullet points, NCERT references, and exam traps so students can revise rapidly.
+                3. Do NOT truncate or add unnecessary filler—deliver the complete polished study material.
+                
+                Raw Source Material:
+                ${rawText.take(25_000)}$extractedDocText
+            """.trimIndent()
+
+            val response = withTimeout(75_000L) {
+                generalModel.generateContent(
+                    content {
+                        text(polishInstruction)
+                        if (attachedImage != null) {
+                            image(attachedImage)
+                        }
+                        if (safeInlineBytes != null && !attachmentMimeType.isNullOrBlank()) {
+                            inlineData(safeInlineBytes, attachmentMimeType)
+                        }
+                    }
+                )
+            }
+            val polished = response.text?.trim().orEmpty()
+            if (polished.isNotBlank()) Result.success(polished)
+            else Result.failure(IllegalStateException("AI Polish returned empty content."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "AI Polish failed", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Admin 3D Library AI Generator:
+     * Generates a self-contained, touch-rotatable, zoomable HTML5/Canvas/Three.js 3D viewer + Hindi annotations.
+     */
+    suspend fun generateInteractiveThreeDModelCode(
+        subjectName: String,
+        chapterName: String,
+        topicName: String,
+        adminPrompt: String
+    ): Result<GeneratedThreeDAsset> {
+        return try {
+            val prompt = """
+                Create an interactive, self-contained HTML5 + Canvas/WebGL 3D educational visualization for NEET UG 2027.
+                Subject: $subjectName | Chapter: $chapterName \vert{} Topic:$topicName
+                Admin Request: ${adminPrompt.ifBlank { "Interactive 3D anatomical/molecular structure with 360° touch drag rotation, pinch/button zoom, and labeled NCERT parts" }}
+                
+                Return ONLY a valid JSON object with these exact keys:
+                {
+                  "title": "Short English + Hindi title",
+                  "descriptionHindi": "Detailed 3-4 line explanation in 100% pure Hindi Medium",
+                  "ncertRef": "NCERT Class & Chapter reference in Hindi",
+                  "hotspotLabelsHindi": ["Label 1 in Hindi", "Label 2 in Hindi", "Label 3 in Hindi", "Label 4 in Hindi"],
+                  "interactiveHtmlCode": "Complete standalone <!DOCTYPE html> document with dark background (#070B14), smooth pointer/touch 360-degree 3D rotation, zoom buttons (+/-), auto-rotate toggle, and clearly rendered 3D geometry + labels using HTML5 Canvas 3D projection (zero external CDN dependency so it works 100% offline)."
+                }
+            """.trimIndent()
+
+            val response = withTimeout(75_000L) {
+                generalModel.generateContent(prompt)
+            }
+            val raw = response.text?.trim().orEmpty()
+            val cleanJson = raw
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val obj = JSONObject(cleanJson)
+            val labelsArr = obj.optJSONArray("hotspotLabelsHindi")
+            val labels = if (labelsArr != null) {
+                (0 until labelsArr.length()).map { labelsArr.optString(it) }.filter { it.isNotBlank() }
+            } else {
+                listOf("मुख्य संरचना", "NCERT प्रमुख भाग", "क्रियात्मक इकाई")
+            }
+
+            Result.success(
+                GeneratedThreeDAsset(
+                    title = obj.optString("title", "$topicName — Interactive 3D"),
+                    descriptionHindi = obj.optString(
+                        "descriptionHindi",
+                        "$topicName की त्रिविमीय (3D) संरचना जिसे आप 360° घुमाकर और ज़ूम करके प्रत्येक NCERT भाग को स्पष्ट रूप से समझ सकते हैं।"
+                    ),
+                    ncertRef = obj.optString("ncertRef", "NCERT $subjectName • $chapterName"),
+                    interactiveHtmlCode = obj.optString("interactiveHtmlCode", ""),
+                    hotspotLabelsHindi = labels
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "3D AI generation failed", e)
             Result.failure(e)
         }
     }
@@ -364,12 +538,6 @@ class DinuAiRepository {
         }
     }
 
-    /**
-     * Generates 100% Pure Hindi Medium study material for AI Upload & Modules Studio:
-     * - mode = "DETAILED_NOTES" -> Detailed Hindi Notes with NCERT page/line highlights
-     * - mode = "SHORT_NOTES_1PAGE" -> Ultra-concise 1-Page Formula & High-Yield Revision Sheet
-     * - mode = "EXCEPTIONS_TRAPS" -> Special Exceptions, Inorganic/Organic/Bio Traps & Tricky NCERT Lines
-     */
     suspend fun generateModuleHindiContent(
         mode: String,
         subject: NeetSubject,
