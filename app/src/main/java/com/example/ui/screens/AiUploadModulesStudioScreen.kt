@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,17 +36,21 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -70,11 +75,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -157,7 +164,7 @@ private fun inspectPickedUris(context: Context, uris: List<Uri>): DetectedFilesB
                 if (firstBytes == null) {
                     runCatching {
                         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        if (bytes != null && bytes.size <= 8_000_000) {
+                        if (bytes != null && bytes.size <= 10_000_000) {
                             firstBytes = bytes
                             firstMime = "application/pdf"
                         }
@@ -182,12 +189,27 @@ private fun inspectPickedUris(context: Context, uris: List<Uri>): DetectedFilesB
                 textBuilder.appendLine("Handwritten / Page Scan: $fileName")
             }
 
+            mime.startsWith("video/", ignoreCase = true) -> {
+                pages += 1
+                scans += 1
+                if (firstBytes == null) {
+                    runCatching {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        if (bytes != null && bytes.size <= 12_000_000) {
+                            firstBytes = bytes
+                            firstMime = mime
+                        }
+                    }
+                }
+                textBuilder.appendLine("Video Lecture: $fileName")
+            }
+
             else -> {
                 pages += 1
                 runCatching {
                     val txt = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
                     if (txt.isNotBlank()) {
-                        textBuilder.appendLine(txt.take(8000))
+                        textBuilder.appendLine(txt.take(12000))
                     }
                 }
             }
@@ -264,6 +286,24 @@ fun AiUploadModulesStudioScreen(
         attachmentMimeType: String?,
         onGenerated: (UploadedModuleEntity, String) -> Unit
     ) -> Unit,
+    onRunCustomAiPolish: (
+        sectionCategory: String,
+        subject: NeetSubject,
+        chapter: String,
+        topic: String,
+        customAdminPrompt: String,
+        rawText: String,
+        attachedImage: Bitmap?,
+        attachmentBytes: ByteArray?,
+        attachmentMimeType: String?,
+        onPolished: (Result<String>) -> Unit
+    ) -> Unit = { _, _, _, _, customPrompt, rawText, _, _, _, cb ->
+        cb(
+            Result.success(
+                "✨ AI Polished Output ($customPrompt):\n\n${rawText.ifBlank { "• NCERT मुख्य बिंदु एवं सूत्र शुद्ध हिंदी माध्यम में संकलित किए गए हैं।" }}"
+            )
+        )
+    },
     onToggleStarModule: (UploadedModuleEntity) -> Unit,
     onDeleteModule: (String) -> Unit,
     onAttemptModuleQuestions: (title: String, subject: NeetSubject, chapter: String, questions: List<NeetQuestion>) -> Unit,
@@ -271,7 +311,6 @@ fun AiUploadModulesStudioScreen(
     onSaveToPrivateVault: (sourceType: String, refId: String, title: String, content: String, expl: String, tags: String) -> Unit
 ) {
     if (!isAdmin) {
-        // Strict Role Guard: Never expose AI Upload & Modules Studio to non-admins
         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Card(shape = RoundedCornerShape(18.dp)) {
                 Column(
@@ -293,8 +332,11 @@ fun AiUploadModulesStudioScreen(
 
     val context = LocalContext.current
 
-    // 1. Targeting Row State
+    // 1. Target Section + 3-Level Folder Hierarchy (Subject -> Chapter -> Topic Sub-Sub-Folder)
+    val studySections = listOf("Notes", "Short Notes", "Modules", "PYQs", "Special")
+    var selectedSection by remember { mutableStateOf("Short Notes") }
     var selectedSubject by remember { mutableStateOf(NeetSubject.PHYSICS) }
+
     val subjectChapters = remember(selectedSubject, customChapters) {
         val base = NeetQuestionBank.chaptersBySubject[selectedSubject].orEmpty()
         val extra = customChapters.filter { it.subject.equals(selectedSubject.name, ignoreCase = true) }.map { it.chapterName }
@@ -304,19 +346,37 @@ fun AiUploadModulesStudioScreen(
         mutableStateOf(subjectChapters.firstOrNull() ?: "Current Electricity")
     }
     var chapterDropdownOpen by remember { mutableStateOf(false) }
-    var customTopic by remember { mutableStateOf("") }
 
-    // 2. Smart Multi-File Dropzone & Active Loaded Module State
+    // Level-3 Topic Sub-Sub-Folders per Chapter
+    val topicSubFolders = remember {
+        mutableStateListOf(
+            "Core NCERT Formulas & Laws",
+            "High-Yield Exceptions & Traps",
+            "Solved Numericals & Diagrams"
+        )
+    }
+    var customTopic by remember { mutableStateOf("Core NCERT Formulas & Laws") }
+    var newTopicBoxInput by remember { mutableStateOf("") }
+    var showNewTopicBoxDialog by remember { mutableStateOf(false) }
+
+    // 2. Smart Multi-Format Dropzone (Text, PDF, Photo, Video, Files)
     var loadedModuleId by remember { mutableStateOf<String?>("umod_current_elec") }
     var activeFileName by remember { mutableStateOf("Current electricity (3).pdf") }
     var detectedPages by remember { mutableIntStateOf(20) }
     var detectedScans by remember { mutableIntStateOf(1) }
     var extractedText by remember { mutableStateOf("") }
+    var directTextNoteInput by remember { mutableStateOf("") }
     var attachedBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var attachedBytes by remember { mutableStateOf<ByteArray?>(null) }
     var attachedMime by remember { mutableStateOf<String?>(null) }
     var hasReadyBanner by remember { mutableStateOf(true) }
     var deepNcertExpansion by remember { mutableStateOf(true) }
+
+    // ✨ AI Polish Studio Drawer State
+    var aiPolishExpanded by remember { mutableStateOf(false) }
+    var aiPolishPrompt by remember { mutableStateOf("") }
+    var aiPolishedPreview by remember { mutableStateOf("") }
+    var isPolishing by remember { mutableStateOf(false) }
 
     // 3. Generator Card 1 (Real MCQs) Controls
     var mcqCountPreset by remember { mutableIntStateOf(20) }
@@ -357,7 +417,7 @@ fun AiUploadModulesStudioScreen(
                 bundle.displayFileName,
                 selectedSubject,
                 selectedChapter,
-                customTopic,
+                "[$selectedSection] $customTopic",
                 bundle.totalPages,
                 bundle.totalScans,
                 bundle.extractedText
@@ -438,11 +498,11 @@ fun AiUploadModulesStudioScreen(
                     }
 
                     Text(
-                        text = "AI Upload & Modules Studio",
+                        text = "AI Upload, 3-Level Folders & ✨ AI Polish Studio",
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold)
                     )
                     Text(
-                        text = "PDFs & handwritten scans persisted in Local Vault + Cloud Sync • 1-click MCQs, Notes & Traps",
+                        text = "Subject › Chapter › Topic Sub-Folders • Upload Text/PDF/Photo/Video • ✨ AI Polish with Custom Prompt",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -450,7 +510,7 @@ fun AiUploadModulesStudioScreen(
             }
         }
 
-        // 2. Targeting Row: Subject Selector + Chapter Dropdown + Optional Custom Topic Input
+        // 2. Universal 3-Level Folder Hierarchy + Target Section Selector
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -461,10 +521,26 @@ fun AiUploadModulesStudioScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        "1. Target Subject, NCERT Chapter & Custom Focus",
+                        "1. Target Section & 3-Level Hierarchy (Subject › Chapter › Topic)",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                         color = CobaltAccent
                     )
+
+                    // Target Public Study Section
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        studySections.forEach { sec ->
+                            FilterChip(
+                                selected = selectedSection == sec,
+                                onClick = { selectedSection = sec },
+                                label = { Text("📂 $sec") }
+                            )
+                        }
+                    }
+
+                    // Level 1: Subject Folder
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -484,6 +560,7 @@ fun AiUploadModulesStudioScreen(
                         }
                     }
 
+                    // Level 2: Chapter Sub-Folder
                     Box(modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(
                             onClick = { chapterDropdownOpen = true },
@@ -491,7 +568,7 @@ fun AiUploadModulesStudioScreen(
                             modifier = Modifier.fillMaxWidth().testTag("upload_studio_chapter_selector")
                         ) {
                             Text(
-                                text = "📘 Chapter: $selectedChapter (${subjectChapters.size} NCERT Chapters) ▾",
+                                text = "📘 Sub-Folder (Chapter): $selectedChapter (${subjectChapters.size}) ▾",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -513,10 +590,41 @@ fun AiUploadModulesStudioScreen(
                         }
                     }
 
+                    // Level 3: Topic Sub-Sub-Folders (Create Unlimited Topic Boxes per Chapter)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "📦 Level-3 Topic Box:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = EmeraldRank
+                        )
+                        TextButton(onClick = { showNewTopicBoxDialog = true }) {
+                            Icon(Icons.Filled.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("+ New Topic Box", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        topicSubFolders.forEach { topicBox ->
+                            FilterChip(
+                                selected = customTopic == topicBox,
+                                onClick = { customTopic = topicBox },
+                                leadingIcon = { Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                label = { Text(topicBox) }
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
                         value = customTopic,
                         onValueChange = { customTopic = it },
-                        label = { Text("Optional Custom Topic (e.g., Morphology exceptions, Kirchhoff's Law traps)") },
+                        label = { Text("Active Topic Box Name (e.g., Ovary, Kirchhoff's Law Traps)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("upload_studio_custom_topic_input")
                     )
@@ -524,7 +632,7 @@ fun AiUploadModulesStudioScreen(
             }
         }
 
-        // 3. Smart Multi-File Dropzone + Ready Status Banner
+        // 3. Multi-Format Uploader (Text, PDF, Photo, Video, Files) + ✨ AI Polish Studio
         item {
             Card(
                 shape = RoundedCornerShape(16.dp),
@@ -535,35 +643,207 @@ fun AiUploadModulesStudioScreen(
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.CloudUpload,
-                        contentDescription = null,
-                        tint = CobaltAccent,
-                        modifier = Modifier.size(34.dp)
-                    )
-                    Text(
-                        text = "Drop PDFs, coaching modules, or handwritten notes",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                    )
-                    Text(
-                        text = "Client-side PDF.js / PdfRenderer extraction • JPEG optimization • saved & synced",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Button(
-                        onClick = {
-                            multiFileLauncher.launch(arrayOf("application/pdf", "image/*", "text/plain"))
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = CobaltAccent),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.testTag("upload_studio_choose_files_btn")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Choose Files", fontWeight = FontWeight.Bold)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Upload Text / PDF / Photo / Video / Files",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = "Target: $selectedSection › ${selectedSubject.label} › $selectedChapter › $customTopic",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanSpark
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.CloudUpload,
+                            contentDescription = null,
+                            tint = CobaltAccent,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+
+                    // Direct Text / Formula Input Box
+                    OutlinedTextField(
+                        value = directTextNoteInput,
+                        onValueChange = { directTextNoteInput = it },
+                        label = { Text("Write or paste raw Hindi Notes / PDF text / Formulas here...") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    // Multi-Format Picker + ✨ AI Polish Toggle Button Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                multiFileLauncher.launch(
+                                    arrayOf("application/pdf", "image/*", "video/*", "text/plain", "*/*")
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = CobaltAccent),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(46.dp).testTag("upload_studio_choose_files_btn")
+                        ) {
+                            Icon(Icons.Filled.Description, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("PDF / Photo / Video", fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+
+                        Button(
+                            onClick = { aiPolishExpanded = !aiPolishExpanded },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (aiPolishExpanded) GoldShield else VioletAi,
+                                contentColor = if (aiPolishExpanded) Color.Black else Color.White
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(46.dp).testTag("ai_polish_toggle_btn")
+                        ) {
+                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("✨ AI Polish", fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+
+                    // ✨ EXPANDABLE AI POLISH STUDIO DRAWER (Custom Prompt + 1-Tap Presets + Live Preview + Publish)
+                    AnimatedVisibility(visible = aiPolishExpanded) {
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = VioletAi.copy(alpha = 0.14f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, VioletAi, RoundedCornerShape(14.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    "✨ AI Polish Studio — Transform Large PDFs / Raw Notes via Custom Prompt",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = GoldShield
+                                )
+                                Text(
+                                    "उदाहरण: 'इस बड़े PDF को केवल 1 पेज के बुलेट-पॉइंट शॉर्ट नोट्स में बदलो और सभी NCERT अपवादों को हाईलाइट करो'",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
+                                // 1-Tap Smart Polish Preset Chips
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf(
+                                        "⚡ Ultra-Short Bullet Notes" to "इस पूरी सामग्री को केवल 1 पेज के अल्ट्रा-शॉर्ट बुलेट-पॉइंट शॉर्ट नोट्स में बदलो।",
+                                        "📖 Detailed Hindi NCERT Notes" to "इसे NCERT लाइन-बाय-लाइन विस्तृत हिंदी नोट्स में व्यवस्थित करो।",
+                                        "⚠️ Extract Exceptions & Traps" to "इसमें से सभी NCERT अपवाद (Exceptions) और NTA के संभावित जाल अलग निकालो।",
+                                        "🧪 Formula & Reaction Sheet" to "सभी मुख्य सूत्र और अभिक्रियाएँ एक त्वरित रिवीज़न शीट में बनाओ।"
+                                    ).forEach { (chipLabel, presetInstruction) ->
+                                        FilterChip(
+                                            selected = aiPolishPrompt == presetInstruction,
+                                            onClick = { aiPolishPrompt = presetInstruction },
+                                            label = { Text(chipLabel, style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = aiPolishPrompt,
+                                    onValueChange = { aiPolishPrompt = it },
+                                    label = { Text("Enter your custom AI Polish prompt...") },
+                                    minLines = 2,
+                                    modifier = Modifier.fillMaxWidth().testTag("ai_polish_prompt_input")
+                                )
+
+                                Button(
+                                    onClick = {
+                                        val combinedSource = buildString {
+                                            if (directTextNoteInput.isNotBlank()) appendLine(directTextNoteInput)
+                                            if (extractedText.isNotBlank()) appendLine(extractedText)
+                                        }
+                                        isPolishing = true
+                                        onRunCustomAiPolish(
+                                            selectedSection,
+                                            selectedSubject,
+                                            selectedChapter,
+                                            customTopic,
+                                            aiPolishPrompt,
+                                            combinedSource,
+                                            attachedBitmap,
+                                            attachedBytes,
+                                            attachedMime
+                                        ) { res ->
+                                            isPolishing = false
+                                            res.onSuccess { polishedText ->
+                                                aiPolishedPreview = polishedText
+                                                directTextNoteInput = polishedText
+                                            }
+                                        }
+                                    },
+                                    enabled = !isPolishing,
+                                    colors = ButtonDefaults.buttonColors(containerColor = VioletAi),
+                                    modifier = Modifier.fillMaxWidth().height(44.dp)
+                                ) {
+                                    if (isPolishing) {
+                                        CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Run ✨ AI Polish Now", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+
+                                if (aiPolishedPreview.isNotBlank()) {
+                                    OutlinedTextField(
+                                        value = aiPolishedPreview,
+                                        onValueChange = {
+                                            aiPolishedPreview = it
+                                            directTextNoteInput = it
+                                        },
+                                        label = { Text("Polished Output (Editable before Publishing)") },
+                                        minLines = 4,
+                                        maxLines = 10,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Direct Publish Text/Polished Content to Selected Section & Topic Box
+                    if (directTextNoteInput.isNotBlank()) {
+                        Button(
+                            onClick = {
+                                onSaveOrUpdateModule(
+                                    loadedModuleId,
+                                    "${selectedSection}_${customTopic.take(22)}.md",
+                                    selectedSubject,
+                                    selectedChapter,
+                                    "[$selectedSection] $customTopic",
+                                    detectedPages,
+                                    detectedScans,
+                                    directTextNoteInput
+                                ) { saved ->
+                                    loadedModuleId = saved.id
+                                    readingModule = saved
+                                    readerTabIndex = if (selectedSection == "Short Notes") 2 else 1
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldRank),
+                            modifier = Modifier.fillMaxWidth().height(44.dp)
+                        ) {
+                            Text("☁️ Publish to $selectedSection › $customTopic (All Users)", fontWeight = FontWeight.Bold)
+                        }
                     }
 
                     // Ready Status Banner
@@ -754,7 +1034,7 @@ fun AiUploadModulesStudioScreen(
                                 customTopic,
                                 detectedPages,
                                 detectedScans,
-                                extractedText,
+                                extractedText.ifBlank { directTextNoteInput },
                                 effectiveMcqCount,
                                 deepNcertExpansion,
                                 autoPublishToGlobalBank,
@@ -781,7 +1061,6 @@ fun AiUploadModulesStudioScreen(
         // Cards 2, 3, 4 — Detailed Hindi Notes, 1-Page Short Notes, Special Exceptions & Traps
         item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                // Card 2 — Detailed Hindi Notes
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = CobaltAccent.copy(alpha = 0.10f)),
@@ -820,7 +1099,7 @@ fun AiUploadModulesStudioScreen(
                                     customTopic,
                                     detectedPages,
                                     detectedScans,
-                                    extractedText,
+                                    extractedText.ifBlank { directTextNoteInput },
                                     deepNcertExpansion,
                                     attachedBitmap,
                                     attachedBytes,
@@ -840,7 +1119,6 @@ fun AiUploadModulesStudioScreen(
                     }
                 }
 
-                // Card 3 — 1-Page Short Notes
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = EmeraldRank.copy(alpha = 0.10f)),
@@ -879,7 +1157,7 @@ fun AiUploadModulesStudioScreen(
                                     customTopic,
                                     detectedPages,
                                     detectedScans,
-                                    extractedText,
+                                    extractedText.ifBlank { directTextNoteInput },
                                     deepNcertExpansion,
                                     attachedBitmap,
                                     attachedBytes,
@@ -899,7 +1177,6 @@ fun AiUploadModulesStudioScreen(
                     }
                 }
 
-                // Card 4 — Special Exceptions & Traps
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = GoldShield.copy(alpha = 0.11f)),
@@ -938,7 +1215,7 @@ fun AiUploadModulesStudioScreen(
                                     customTopic,
                                     detectedPages,
                                     detectedScans,
-                                    extractedText,
+                                    extractedText.ifBlank { directTextNoteInput },
                                     deepNcertExpansion,
                                     attachedBitmap,
                                     attachedBytes,
@@ -995,7 +1272,6 @@ fun AiUploadModulesStudioScreen(
             }
         }
 
-        // 2-Column Responsive Grid of Saved Modules
         val chunkedModules = filteredModules.chunked(2)
         items(chunkedModules, key = { pair -> pair.joinToString("_") { it.id } }) { pair ->
             Row(
@@ -1138,7 +1414,35 @@ fun AiUploadModulesStudioScreen(
         }
     }
 
-    // Reader Modal for Saved Module (MCQs, Detailed Notes, 1-Page Short Notes, Exceptions & Traps)
+    // Add New Level-3 Topic Box Dialog
+    if (showNewTopicBoxDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewTopicBoxDialog = false },
+            title = { Text("📦 Create New Topic Box under $selectedChapter") },
+            text = {
+                OutlinedTextField(
+                    value = newTopicBoxInput,
+                    onValueChange = { newTopicBoxInput = it },
+                    label = { Text("Topic Name (e.g., Ovary, Kirchhoff's Law, VSEPR)") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val clean = newTopicBoxInput.trim()
+                    if (clean.isNotBlank()) {
+                        if (!topicSubFolders.contains(clean)) topicSubFolders.add(clean)
+                        customTopic = clean
+                        newTopicBoxInput = ""
+                        showNewTopicBoxDialog = false
+                    }
+                }) { Text("Create Topic Box") }
+            },
+            dismissButton = { TextButton(onClick = { showNewTopicBoxDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    // Reader Modal for Saved Module
     if (readingModule != null) {
         val mod = readingModule!!
         val decodedQuestions = remember(mod.questionsJson) {
@@ -1246,7 +1550,9 @@ fun AiUploadModulesStudioScreen(
                             1 -> {
                                 Text(
                                     text = mod.detailedNotesHindi.ifBlank {
-                                        "अभी विस्तृत हिंदी नोट्स जनरेट नहीं किए गए हैं। मॉड्यूल को Load करके 'Card 2 — Generate Notes' दबाएँ।"
+                                        mod.extractedText.ifBlank {
+                                            "अभी विस्तृत हिंदी नोट्स जनरेट नहीं किए गए हैं। मॉड्यूल को Load करके 'Card 2 — Generate Notes' दबाएँ।"
+                                        }
                                     },
                                     style = MaterialTheme.typography.bodySmall
                                 )
@@ -1282,6 +1588,7 @@ fun AiUploadModulesStudioScreen(
                                     if (mod.detailedNotesHindi.isNotBlank()) appendLine(mod.detailedNotesHindi)
                                     if (mod.shortNotesHindi.isNotBlank()) appendLine("\n${mod.shortNotesHindi}")
                                     if (mod.exceptionsHindi.isNotBlank()) appendLine("\n${mod.exceptionsHindi}")
+                                    if (mod.extractedText.isNotBlank()) appendLine("\n${mod.extractedText}")
                                 }.ifBlank { "${mod.subject} • ${mod.chapter} (${mod.questionCount} Qs)" }
                                 onSaveToPrivateVault(
                                     "Module",
