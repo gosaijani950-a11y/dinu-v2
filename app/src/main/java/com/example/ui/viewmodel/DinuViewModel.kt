@@ -9,6 +9,7 @@ import com.example.data.local.AppPrefsState
 import com.example.data.local.CustomChapterEntity
 import com.example.data.local.DinuVaultDao
 import com.example.data.local.FsrsCardEntity
+import com.example.data.local.LocalAuthSession
 import com.example.data.local.LocalSecretArchiveEntity
 import com.example.data.local.MistakeNoteEntity
 import com.example.data.local.PersonalBestEntity
@@ -26,6 +27,7 @@ import com.example.data.local.VaultEntryEntity
 import com.example.data.model.AdminUserRow
 import com.example.data.model.AppConfig
 import com.example.data.model.CommunityMessage
+import com.example.data.model.CommunitySettings
 import com.example.data.model.DuelMatch
 import com.example.data.model.EmergencyTicket
 import com.example.data.model.HeaderTapConfig
@@ -40,7 +42,6 @@ import com.example.data.model.QuestionReport
 import com.example.data.model.QuizActivityLog
 import com.example.data.model.QuizDifficulty
 import com.example.data.model.QuizSetupConfig
-import com.example.data.model.QuizSourceMode
 import com.example.data.model.SecretMessage
 import com.example.data.model.SecretRoom
 import com.example.data.model.ShieldTier
@@ -49,15 +50,17 @@ import com.example.data.model.StudioDifficultyTier
 import com.example.data.model.StudioGenerationRequest
 import com.example.data.model.SubAdminAccount
 import com.example.data.model.SubScreen
+import com.example.data.model.ThreeDModelItem
+import com.example.data.model.ThreeDSourceType
 import com.example.data.model.UserPrivateSecurity
 import com.example.data.model.UserProfile
 import com.example.data.remote.AiUiState
+import com.example.data.remote.AppReleaseInfo
+import com.example.data.remote.AutoUpdateEngine
 import com.example.data.remote.CloudflareWorkerClient
 import com.example.data.remote.DinuAiRepository
 import com.example.data.remote.DinuFirestoreRepository
 import com.example.data.seed.NeetQuestionBank
-import org.json.JSONArray
-import org.json.JSONObject
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -75,12 +78,15 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import kotlin.math.ceil
 
 data class CountdownState(
     val days: Long = 155,
@@ -160,7 +166,6 @@ class DinuViewModel(
     companion object {
         private const val TAG = "DinuVM"
         private const val STOP_TIMEOUT = 5000L
-        // NEET UG 2027 target date: May 2, 2027 14:00 IST
         private val NEET_TARGET_MILLIS: Long = Calendar.getInstance(TimeZone.getTimeZone("Asia/Kolkata")).apply {
             set(2027, Calendar.MAY, 2, 14, 0, 0)
             set(Calendar.MILLISECOND, 0)
@@ -168,6 +173,7 @@ class DinuViewModel(
     }
 
     private val cfWorkerClient = CloudflareWorkerClient()
+    private val autoUpdateEngine = AutoUpdateEngine()
     private val navHistory = ArrayDeque<NavSnapshot>()
 
     // Navigation & UI state
@@ -188,6 +194,9 @@ class DinuViewModel(
 
     private val _syncPulse = MutableStateFlow(false)
     val syncPulse: StateFlow<Boolean> = _syncPulse.asStateFlow()
+
+    private val _availableOtaUpdate = MutableStateFlow<AppReleaseInfo?>(null)
+    val availableOtaUpdate: StateFlow<AppReleaseInfo?> = _availableOtaUpdate.asStateFlow()
 
     // Live Countdown & DND Focus Timer
     private val _countdown = MutableStateFlow(computeCountdown())
@@ -233,6 +242,14 @@ class DinuViewModel(
     // Preferences & Room Vault Flows
     val appPrefs: StateFlow<AppPrefsState> = prefs.prefsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), AppPrefsState())
+
+    val dailyCreditsRemaining: StateFlow<Int> = appPrefs
+        .map { state ->
+            val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val used = if (state.dailyMediaCreditsDate == todayKey) state.dailyMediaCreditsUsed else 0
+            (35 - used).coerceIn(0, 35)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), 35)
 
     val studyFolders: StateFlow<List<StudyFolderEntity>> = vaultDao.observeFolders()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
@@ -304,7 +321,6 @@ class DinuViewModel(
     private val _eyeGuardSecondsLeft = MutableStateFlow(20 * 60)
     val eyeGuardSecondsLeft: StateFlow<Int> = _eyeGuardSecondsLeft.asStateFlow()
 
-    // Firestore Reactive Flows (with Two-Tier Unwrapping)
     private fun <T> safeFlow(flow: kotlinx.coroutines.flow.Flow<T?>, label: String): kotlinx.coroutines.flow.Flow<T?> =
         flow.catch { error ->
             val fsErr = generateSequence(error) { it.cause }
@@ -375,6 +391,16 @@ class DinuViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
+    val communitySettings: StateFlow<CommunitySettings> = firestoreRepo.observeCommunitySettings()
+        .catch { error ->
+            val fsErr = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (fsErr == null && error is CancellationException) throw error
+            emit(CommunitySettings())
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), CommunitySettings())
+
     val mySecretRooms: StateFlow<List<SecretRoom>> = firestoreRepo.observeMySecretRooms(currentUserId)
         .catch { error ->
             val fsErr = generateSequence(error) { it.cause }
@@ -444,12 +470,12 @@ class DinuViewModel(
     val isEmailVerifiedAdmin: Boolean
         get() = currentUserEmail.equals("gosaijani950@gmail.com", ignoreCase = true)
 
-    // Active Secret Messages flow
     private val _secretMessages = MutableStateFlow<List<SecretMessage>>(emptyList())
     val secretMessages: StateFlow<List<SecretMessage>> = _secretMessages.asStateFlow()
 
     private var secretMsgJob: kotlinx.coroutines.Job? = null
     private val purgedSecretMsgIds = mutableSetOf<String>()
+    private val purgedCommunityIds = mutableSetOf<String>()
 
     init {
         viewModelScope.launch {
@@ -461,13 +487,21 @@ class DinuViewModel(
             vaultDao.insertFolderIfMissing(StudyFolderEntity("folder_traps", "NCERT Traps 2027", 0xFFEF4444))
             seedInitialStudyVaultAndModulesIfEmpty()
             checkMonthlyShieldProtectorReset()
+            checkOtaUpdates(currentVersionCode = 1)
         }
 
-        // Sync remote header tap config to offline DataStore cache automatically
         viewModelScope.launch {
             remoteHeaderTapConfig.collect { remote ->
                 if (remote != null) {
                     prefs.saveHeaderTapConfigJson(remote.toJsonString())
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            appConfig.collect { cfg ->
+                if (cfg != null) {
+                    prefs.cacheLockState(cfg.lockMode, cfg.announcement)
                 }
             }
         }
@@ -511,8 +545,8 @@ class DinuViewModel(
                         _eyeGuardSecondsLeft.value = nextEye
                     }
                 }
-                // Auto-purge expired self-destructing secret messages & 90s media
                 val now = System.currentTimeMillis()
+                // Auto-purge expired secret room messages
                 val room = _activeSecretRoom.value
                 if (room != null) {
                     _secretMessages.value
@@ -526,6 +560,183 @@ class DinuViewModel(
                             }
                         }
                 }
+                // Auto-purge expired self-destructing Community messages
+                communityMessages.value
+                    .filter { it.expiresAtMillis in 1..now && purgedCommunityIds.add(it.id) }
+                    .forEach { expiredComm ->
+                        launch {
+                            firestoreRepo.deleteCommunityMessageForEveryone(expiredComm.id)
+                        }
+                    }
+            }
+        }
+    }
+
+    // --- Stage 1 Compulsory Auth & Stage 2 Post-Login App Lock Gate ---
+    fun registerStudentAccount(
+        fullName: String,
+        username: String,
+        mobile: String,
+        securityCode: String,
+        secretCode: String,
+        targetYear: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val session = LocalAuthSession(
+                isLoggedIn = true,
+                userId = currentUserId,
+                fullName = fullName,
+                username = username,
+                mobile = mobile,
+                securityCode = securityCode,
+                secretCode = secretCode,
+                targetYear = targetYear,
+                registeredAtMillis = now
+            )
+            prefs.saveAuthSession(session)
+            firestoreRepo.ensureUserInitialized(currentUserId, fullName, "$username@dinu.neet")
+            firestoreRepo.updateSecurityCodes(currentUserId, mobile, securityCode, secretCode)
+            onResult(Result.success(Unit))
+        }
+    }
+
+    fun loginStudentAccount(
+        identifier: String,
+        securityCode: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val saved = appPrefs.value.authSession
+            val secRemote = privateSecurity.value
+            val matchesLocal = saved.username.isNotBlank() &&
+                (saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier) &&
+                saved.securityCode == securityCode
+
+            val matchesRemote = secRemote != null &&
+                (secRemote.mobileNumber == identifier || currentUserName.equals(identifier, ignoreCase = true)) &&
+                secRemote.securityCode == securityCode
+
+            if (matchesLocal || matchesRemote) {
+                val restored = if (matchesLocal) {
+                    saved.copy(isLoggedIn = true)
+                } else {
+                    LocalAuthSession(
+                        isLoggedIn = true,
+                        userId = currentUserId,
+                        fullName = userProfile.value?.fullName ?: currentUserName,
+                        username = userProfile.value?.username ?: identifier,
+                        mobile = secRemote?.mobileNumber.orEmpty(),
+                        securityCode = securityCode,
+                        secretCode = secRemote?.secretCode ?: "NEET27",
+                        registeredAtMillis = saved.registeredAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    )
+                }
+                prefs.saveAuthSession(restored)
+                onResult(Result.success(Unit))
+            } else {
+                onResult(Result.failure(IllegalArgumentException("गलत Username/Mobile या Security Code!")))
+            }
+        }
+    }
+
+    fun resetSingleCodeFromGate(
+        identifier: String,
+        resetSecurity: Boolean,
+        knownOtherCode: String,
+        newCode: String,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val saved = appPrefs.value.authSession
+            val cleanNew = newCode.trim()
+            if (cleanNew.length < 4) {
+                onResult(Result.failure(IllegalArgumentException("नया कोड कम से कम 4 अक्षरों का होना चाहिए।")))
+                return@launch
+            }
+            val idOk = saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier
+            if (!idOk) {
+                onResult(Result.failure(IllegalArgumentException("यह Username या Mobile इस डिवाइस पर पंजीकृत नहीं है।")))
+                return@launch
+            }
+            if (resetSecurity) {
+                if (knownOtherCode != saved.secretCode) {
+                    onResult(Result.failure(IllegalArgumentException("गलत Secret Code! Security Code रीसेट नहीं हो सकता।")))
+                    return@launch
+                }
+                prefs.updateSessionCodes(cleanNew, saved.secretCode)
+                firestoreRepo.updateSecurityCodes(currentUserId, saved.mobile, cleanNew, saved.secretCode)
+                onResult(Result.success(Unit))
+            } else {
+                if (knownOtherCode != saved.securityCode) {
+                    onResult(Result.failure(IllegalArgumentException("गलत Security Code! Secret Code रीसेट नहीं हो सकता।")))
+                    return@launch
+                }
+                prefs.updateSessionCodes(saved.securityCode, cleanNew)
+                firestoreRepo.updateSecurityCodes(currentUserId, saved.mobile, saved.securityCode, cleanNew)
+                onResult(Result.success(Unit))
+            }
+        }
+    }
+
+    fun submitEmergencyRecoveryFromGate(
+        fullName: String,
+        username: String,
+        mobile: String,
+        onDone: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val saved = appPrefs.value.authSession
+            val prof = UserProfile(
+                userId = currentUserId,
+                fullName = fullName.ifBlank { saved.fullName.ifBlank { "NEET Aspirant" } },
+                username = username.ifBlank { saved.username.ifBlank { "aspirant" } },
+                streakDays = userProfile.value?.streakDays ?: 1L,
+                shieldTier = userProfile.value?.shieldTier ?: ShieldTier.BRONZE.name
+            )
+            firestoreRepo.submitEmergencyTicket(
+                profile = prof,
+                mobileNumber = mobile.ifBlank { saved.mobile },
+                securityCodeSnapshot = saved.securityCode,
+                secretCodeSnapshot = saved.secretCode
+            )
+            onDone("🚨 Emergency Ticket Admin के Emergency Box में भेज दिया गया है! शीघ्र ही आपके कोड रीसेट कर दिए जाएँगे।")
+        }
+    }
+
+    fun logoutStudentSession() {
+        viewModelScope.launch {
+            prefs.clearAuthSession()
+            showToast("Logged out safely.")
+        }
+    }
+
+    fun isAppLockedForCurrentUser(cfg: AppConfig?, state: AppPrefsState): Boolean {
+        if (isEmailVerifiedAdmin || state.adminUnlockedLocally) return false
+        val lockMode = cfg?.lockMode ?: state.cachedLockMode
+        if (lockMode == "NONE" || lockMode.isBlank()) return false
+
+        val activeKey = cfg?.activeAccessKey?.trim().orEmpty()
+        if (activeKey.isNotBlank() && state.unlockedAccessKey.equals(activeKey, ignoreCase = true)) {
+            return false
+        }
+
+        val lockUpdatedSec = cfg?.updatedAt?.seconds ?: 0L
+        val regMillis = state.authSession.registeredAtMillis
+        return when (lockMode) {
+            "ALL" -> true
+            "NEW_ONLY" -> lockUpdatedSec == 0L || regMillis >= (lockUpdatedSec * 1000L - 60_000L)
+            "OLD_ONLY" -> lockUpdatedSec > 0L && regMillis > 0L && regMillis < (lockUpdatedSec * 1000L)
+            else -> false
+        }
+    }
+
+    fun checkOtaUpdates(currentVersionCode: Int) {
+        viewModelScope.launch {
+            val info = autoUpdateEngine.checkForUpdates(currentVersionCode)
+            if (info != null && info.latestVersionCode > currentVersionCode) {
+                _availableOtaUpdate.value = info
             }
         }
     }
@@ -628,7 +839,7 @@ class DinuViewModel(
         }
     }
 
-    // --- Navigation (True History Back Stack vs Home Jump) ---
+    // --- Navigation ---
     private fun pushNavHistory() {
         val snap = NavSnapshot(
             tab = _activeTab.value,
@@ -685,9 +896,7 @@ class DinuViewModel(
 
     // --- Preferences ---
     fun toggleDarkMode() {
-        viewModelScope.launch {
-            prefs.toggleDarkTheme(!appPrefs.value.darkTheme)
-        }
+        viewModelScope.launch { prefs.toggleDarkTheme(!appPrefs.value.darkTheme) }
     }
 
     fun setWarmReader(enabled: Boolean) {
@@ -695,15 +904,11 @@ class DinuViewModel(
     }
 
     fun cycleFontScale(delta: Float) {
-        viewModelScope.launch {
-            prefs.setFontScale(appPrefs.value.fontScale + delta)
-        }
+        viewModelScope.launch { prefs.setFontScale(appPrefs.value.fontScale + delta) }
     }
 
     fun setFontScaleExact(scale: Float) {
-        viewModelScope.launch {
-            prefs.setFontScale(scale)
-        }
+        viewModelScope.launch { prefs.setFontScale(scale) }
     }
 
     fun resetFontScaleToDefault() {
@@ -748,14 +953,15 @@ class DinuViewModel(
     }
 
     fun unlockAppWithKey(inputKey: String): Boolean {
-        val cfg = appConfig.value ?: return true
-        if (cfg.keyType == "LIMITED_USE" && cfg.usesRemaining <= 0L) {
+        val cfg = appConfig.value
+        val expectedKey = cfg?.activeAccessKey?.trim().orEmpty().ifBlank { "DINU@2027" }
+        if (cfg != null && cfg.keyType == "LIMITED_USE" && cfg.usesRemaining <= 0L) {
             showToast("Access Key usage quota exhausted! Request new key from Admin.")
             return false
         }
-        val match = inputKey.trim().equals(cfg.activeAccessKey.trim(), ignoreCase = true)
+        val match = inputKey.trim().equals(expectedKey, ignoreCase = true)
         if (match) {
-            viewModelScope.launch { prefs.saveUnlockedAccessKey(cfg.activeAccessKey) }
+            viewModelScope.launch { prefs.saveUnlockedAccessKey(expectedKey) }
             showToast("Access Key Verified! Welcome back.")
         } else {
             showToast("Invalid Access Key! Request key via WhatsApp.")
@@ -989,7 +1195,6 @@ class DinuViewModel(
         _quizSession.value = session.copy(isSubmitted = true, showOmrGrid = false)
 
         viewModelScope.launch {
-            // Update Personal Best Ghost Pace
             val topicKey = session.title.lowercase()
             val prevBest = vaultDao.getPersonalBest(topicKey)
             if (prevBest == null || scoreDelta >= prevBest.bestScore) {
@@ -1046,7 +1251,7 @@ class DinuViewModel(
         navigateBackOneStep()
     }
 
-    // --- AI Quiz Generators (Snap-to-Clone & Video/Doc Quiz) ---
+    // --- AI Quiz Generators ---
     fun generateAiPaper(
         sourcePrompt: String,
         count: Int,
@@ -1075,7 +1280,6 @@ class DinuViewModel(
         }
     }
 
-    // --- AI Quiz & Publishing Studio ---
     fun generateStudioMcqs(
         request: StudioGenerationRequest,
         bitmap: Bitmap? = null,
@@ -1431,7 +1635,6 @@ class DinuViewModel(
     }
 
     private fun parseBulkQuestions(raw: String, subject: NeetSubject, chapter: String): List<NeetQuestion> {
-        // Try JSON array first
         runCatching {
             val arr = JSONArray(raw)
             val list = (0 until arr.length()).mapNotNull { i ->
@@ -1458,7 +1661,6 @@ class DinuViewModel(
             if (list.isNotEmpty()) return list
         }
 
-        // Fallback block-text parser: blocks separated by blank line, with Q:, A), B), C), D), ANS:
         return raw.split(Regex("\\n\\s*\\n")).mapNotNull { block ->
             val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
             if (lines.size < 5) return@mapNotNull null
@@ -1512,7 +1714,6 @@ class DinuViewModel(
         )
     }
 
-    // --- Floating DINU AI Doubt Solver (Zero Server Storage -> Saves to Room) ---
     fun askDinuAi(
         prompt: String,
         image: Bitmap?,
@@ -1558,6 +1759,73 @@ class DinuViewModel(
         _dinuAiState.value = AiUiState.Idle
     }
 
+    // --- Interactive 3D NEET Library AI Generator ---
+    fun generateAi3DModelAsset(
+        subjectName: String,
+        chapterName: String,
+        topicName: String,
+        adminPrompt: String,
+        onResult: (Result<ThreeDModelItem>) -> Unit
+    ) {
+        viewModelScope.launch {
+            aiRepo.generateInteractiveThreeDModelCode(subjectName, chapterName, topicName, adminPrompt)
+                .onSuccess { generated ->
+                    onResult(
+                        Result.success(
+                            ThreeDModelItem(
+                                id = "3d_${UUID.randomUUID().toString().take(8)}",
+                                folderId = "f_${subjectName.lowercase()}",
+                                subjectName = subjectName,
+                                chapterName = chapterName,
+                                topicName = topicName,
+                                title = generated.title,
+                                descriptionHindi = generated.descriptionHindi,
+                                ncertRef = generated.ncertRef,
+                                sourceType = ThreeDSourceType.AI_GENERATED,
+                                codeOrUrl = generated.interactiveHtmlCode,
+                                hotspotLabelsHindi = generated.hotspotLabelsHindi
+                            )
+                        )
+                    )
+                }
+                .onFailure { err -> onResult(Result.failure(err)) }
+        }
+    }
+
+    // --- Admin ✨ AI Polish Custom Prompt Studio ---
+    fun runCustomAiPolish(
+        sectionCategory: String,
+        subject: NeetSubject,
+        chapter: String,
+        topic: String,
+        customAdminPrompt: String,
+        rawText: String,
+        attachedImage: Bitmap?,
+        attachmentBytes: ByteArray?,
+        attachmentMimeType: String?,
+        onPolished: (Result<String>) -> Unit
+    ) {
+        viewModelScope.launch {
+            aiRepo.polishStudyMaterialWithCustomPrompt(
+                sectionCategory = sectionCategory,
+                subject = subject,
+                chapter = chapter,
+                topic = topic,
+                customAdminPrompt = customAdminPrompt,
+                rawText = rawText,
+                attachedImage = attachedImage,
+                attachmentBytes = attachmentBytes,
+                attachmentMimeType = attachmentMimeType
+            ).onSuccess { polished ->
+                showToast("✨ AI Polish completed! Review & Publish to All Users.")
+                onPolished(Result.success(polished))
+            }.onFailure { err ->
+                showToast("AI Polish error: ${err.localizedMessage}")
+                onPolished(Result.failure(err))
+            }
+        }
+    }
+
     // --- FSRS Active Recall & Mistake Notebook ---
     fun rateFsrsCard(card: FsrsCardEntity, rating: Int) {
         viewModelScope.launch {
@@ -1587,7 +1855,7 @@ class DinuViewModel(
         }
     }
 
-    // --- Study Vault Folders & Nested Private Vault Engine (100% Local, 0 KB Server) ---
+    // --- Study Vault Folders & Nested Private Vault Engine ---
     private data class SourceFolderSpec(
         val id: String,
         val name: String,
@@ -1606,6 +1874,7 @@ class DinuViewModel(
             "pyq" -> SourceFolderSpec("fld_root_pyqs", "PYQs", 0xFFF59E0B)
             "dinu ai" -> SourceFolderSpec("fld_root_dinu_ai", "DINU AI", 0xFFA855F7)
             "secret chat" -> SourceFolderSpec("fld_root_secret_chat", "Secret Chat", 0xFFEF4444)
+            "3d model" -> SourceFolderSpec("fld_root_3d_models", "3D Models", 0xFF06B6D4)
             "media" -> SourceFolderSpec("fld_root_private_media", "Private Media", 0xFFEC4899)
             else -> SourceFolderSpec("folder_default", "High-Yield Bio & Phy", 0xFF3B82F6)
         }
@@ -1957,7 +2226,7 @@ class DinuViewModel(
         }
     }
 
-    // --- Arena Leaderboards (Solo + Squad, Weekly + 30-Day Custom Filter) ---
+    // --- Arena Leaderboards ---
     fun computeSoloLeaderboard(startMillis: Long, endMillis: Long): List<SoloLeaderboardRow> {
         val grouped = quizLogs.value
             .filter { log ->
@@ -2047,23 +2316,157 @@ class DinuViewModel(
         }
     }
 
-    // --- Community Chat (@dinu AI) & Secret Chat ---
+    // --- Community Chat (35-Credit Media Quota, 90s Auto-Purge, 3-Report Auto-Delete, Context-Aware @dinu AI Quote-Reply) ---
     fun sendCommunityMessage(text: String) {
-        if (text.isBlank()) return
-        viewModelScope.launch {
-            val prof = userProfile.value ?: UserProfile(userId = currentUserId, username = currentUserName)
-            firestoreRepo.postCommunityMessage(prof, text, aiGenerated = false)
-                .onFailure { showToast("Send failed: ${it.localizedMessage}") }
+        sendCommunityMessageAdvanced(text, null, "", "", null, 0L)
+    }
 
-            if (text.contains("@dinu", ignoreCase = true)) {
-                aiRepo.generateCommunityDinuReply(text)
-                    .onSuccess { reply ->
-                        firestoreRepo.postCommunityMessage(prof, reply, aiGenerated = true)
+    fun sendCommunityMessageAdvanced(
+        text: String,
+        replyTo: CommunityMessage?,
+        mediaType: String,
+        mimeType: String,
+        bytes: ByteArray?,
+        personalSelfDestructSeconds: Long
+    ) {
+        if (text.isBlank() && bytes == null) return
+        val sessionUser = appPrefs.value.authSession.username
+        val prof = (userProfile.value ?: UserProfile(userId = currentUserId, username = currentUserName)).let {
+            if (sessionUser.isNotBlank()) it.copy(username = sessionUser) else it
+        }
+
+        viewModelScope.launch {
+            var uploadedMediaId = ""
+            var sizeMb = 0.0
+
+            if (mediaType.isNotBlank() && bytes != null) {
+                val creditsNeeded = ceil(bytes.size / (1024.0 * 1024.0)).toInt().coerceAtLeast(1)
+                if (creditsNeeded > dailyCreditsRemaining.value) {
+                    showToast("⚠️ Insufficient daily media credits ($creditsNeeded Cr needed, ${dailyCreditsRemaining.value}/35 Cr left)")
+                    return@launch
+                }
+                sizeMb = bytes.size / (1024.0 * 1024.0)
+                val up = cfWorkerClient.uploadEphemeralMedia(
+                    uid = currentUserId,
+                    username = prof.username,
+                    roomId = "NEET_2027_GLOBAL",
+                    mediaType = mediaType,
+                    mimeType = mimeType,
+                    bytes = bytes
+                ).getOrNull()
+                uploadedMediaId = up?.mediaId ?: "comm_med_${System.currentTimeMillis()}"
+
+                val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                prefs.recordMediaCreditsSpent(todayKey, creditsNeeded)
+
+                // Preserve local copy in phone storage while server auto-deletes in 90s
+                vaultDao.archiveSecretMessage(
+                    LocalSecretArchiveEntity(
+                        id = uploadedMediaId,
+                        roomId = "NEET_2027_GLOBAL",
+                        senderName = prof.username,
+                        text = text
+                    )
+                )
+            }
+
+            val now = System.currentTimeMillis()
+            val expiresAt = if (personalSelfDestructSeconds > 0L) now + personalSelfDestructSeconds * 1000L else 0L
+
+            val postResult = firestoreRepo.postCommunityMessageAdvanced(
+                profile = prof,
+                text = text,
+                aiGenerated = false,
+                replyToId = replyTo?.id.orEmpty(),
+                replyToUsername = replyTo?.username.orEmpty(),
+                replyToPreview = replyTo?.text.orEmpty(),
+                mediaType = mediaType,
+                mediaId = uploadedMediaId,
+                mediaSizeMb = sizeMb,
+                expiresAtMillis = expiresAt
+            )
+
+            postResult.onSuccess { postedMsgId ->
+                if (mediaType.isNotBlank()) {
+                    showToast("Sent $mediaType! Server auto-purges in 90s (Kept in phone storage).")
+                }
+                // Trigger @dinu AI ONLY when @dinu is mentioned, reading last 100–200 messages, and ALWAYS posting as a direct Quote-Reply
+                if (text.contains("@dinu", ignoreCase = true)) {
+                    val contextLines = communityMessages.value.takeLast(200).map { m ->
+                        "@${m.username}: ${m.text}"
                     }
+                    aiRepo.generateCommunityDinuReply(
+                        askingUsername = prof.username,
+                        doubtText = text,
+                        recentMessagesContext = contextLines
+                    ).onSuccess { reply ->
+                        firestoreRepo.postCommunityMessageAdvanced(
+                            profile = prof,
+                            text = reply,
+                            aiGenerated = true,
+                            replyToId = postedMsgId,
+                            replyToUsername = prof.username,
+                            replyToPreview = text
+                        )
+                    }.onFailure { err ->
+                        showToast("DINU AI busy: ${err.localizedMessage}")
+                    }
+                }
+            }.onFailure { err ->
+                showToast("Send failed: ${err.localizedMessage}")
             }
         }
     }
 
+    fun toggleCommunityLike(msg: CommunityMessage) {
+        viewModelScope.launch {
+            firestoreRepo.toggleCommunityMessageLike(msg)
+        }
+    }
+
+    fun reportCommunityMessage(msg: CommunityMessage) {
+        viewModelScope.launch {
+            firestoreRepo.reportCommunityMessage(msg).onSuccess { autoDeleted ->
+                if (autoDeleted) {
+                    showToast("🚨 3 Reports reached — Message automatically deleted for everyone!")
+                } else {
+                    showToast("🚩 Reported (${msg.reportedByUids.size + 1}/3 towards auto-delete).")
+                }
+            }
+        }
+    }
+
+    fun deleteCommunityMessageForEveryone(msgId: String) {
+        viewModelScope.launch {
+            firestoreRepo.deleteCommunityMessageForEveryone(msgId)
+                .onSuccess { showToast("Deleted from community for everyone!") }
+        }
+    }
+
+    fun adminPinCommunityMessage(msgId: String, pin: Boolean) {
+        viewModelScope.launch {
+            firestoreRepo.adminPinCommunityMessage(msgId, pin)
+                .onSuccess { showToast(if (pin) "📌 Pinned message to top!" else "Unpinned message.") }
+        }
+    }
+
+    fun adminBlockCommunityUser(targetUid: String, block: Boolean) {
+        viewModelScope.launch {
+            val cur = communitySettings.value
+            val nextList = if (block) (cur.blockedCommunityUids + targetUid).distinct() else (cur.blockedCommunityUids - targetUid)
+            firestoreRepo.adminUpdateCommunitySettings(cur.copy(blockedCommunityUids = nextList))
+                .onSuccess { showToast(if (block) "🚫 User blocked from Community!" else "User unblocked.") }
+        }
+    }
+
+    fun adminUpdateCommunitySettings(newSettings: CommunitySettings) {
+        viewModelScope.launch {
+            firestoreRepo.adminUpdateCommunitySettings(newSettings)
+                .onSuccess { showToast("✅ Community rules updated live!") }
+        }
+    }
+
+    // --- Secret Chat ---
     fun createSecretRoom(title: String, mode: String) {
         viewModelScope.launch {
             firestoreRepo.createSecretRoom(title, mode)
@@ -2092,7 +2495,6 @@ class DinuViewModel(
             return
         }
         viewModelScope.launch {
-            // Check existing personal rooms matching username or code first
             val existing = mySecretRooms.value.firstOrNull {
                 it.roomCode.equals(cleanCode, ignoreCase = true) ||
                     it.title.contains(cleanUser, ignoreCase = true)
@@ -2186,7 +2588,6 @@ class DinuViewModel(
                         else -> "🎬 Short Video (${durationSeconds}s, ${bytes.size / 1024} KB) • Server auto-deletes in 90s"
                     }
                 }
-                // Preserve local phone copy immediately
                 vaultDao.archiveSecretMessage(
                     LocalSecretArchiveEntity(
                         id = up.mediaId,
@@ -2274,6 +2675,7 @@ class DinuViewModel(
             return
         }
         viewModelScope.launch {
+            prefs.updateSessionCodes(newSecurityCode, newSecretCode, mobile)
             firestoreRepo.updateSecurityCodes(currentUserId, mobile, newSecurityCode, newSecretCode)
                 .onSuccess { showToast("Security & Secret Codes updated!") }
                 .onFailure { showToast("Update failed: ${it.localizedMessage}") }
@@ -2356,7 +2758,6 @@ class DinuViewModel(
     }
 
     fun loadAdminStreams() {
-        if (!isEmailVerifiedAdmin) return
         viewModelScope.launch {
             firestoreRepo.observeAllUsersForAdmin().catch { emit(emptyList()) }.collect { users ->
                 _adminUsers.value = users
@@ -2470,6 +2871,7 @@ class DinuViewModel(
         usesRemaining: Long = 100L
     ) {
         viewModelScope.launch {
+            prefs.cacheLockState(lockMode, announcement)
             firestoreRepo.adminUpdateAppConfig(lockMode, accessKey, expiryHours, announcement, keyType, usesRemaining)
                 .onSuccess { showToast("App Lock & Access Key updated live!") }
                 .onFailure { showToast("Failed: ${it.localizedMessage}") }
@@ -2494,51 +2896,16 @@ class DinuViewModel(
         saveAdminHeaderTapConfig(HeaderTapConfig())
     }
 
-    // --- Seed Initial Global Study Vault (Admin Folders & Links) & Saved Modules ---
+    // --- Seed Initial Global Study Vault & Saved Modules ---
     private suspend fun seedInitialStudyVaultAndModulesIfEmpty() {
         if (vaultDao.countStudyVaultFolders() == 0) {
             val now = System.currentTimeMillis()
             val folders = listOf(
-                StudyVaultFolderEntity(
-                    id = "svf_allen_modules",
-                    name = "Allen Modules",
-                    description = "Kota Classroom & Leader Target NEET 2027 Chapterwise PDFs",
-                    isPinned = true,
-                    subjectTag = "Modules",
-                    createdAtMillis = now
-                ),
-                StudyVaultFolderEntity(
-                    id = "svf_allen_notes",
-                    name = "Allen Notes",
-                    description = "Kota Star Batch Handwritten Hindi Medium Class Notes",
-                    isPinned = true,
-                    subjectTag = "Notes",
-                    createdAtMillis = now + 1
-                ),
-                StudyVaultFolderEntity(
-                    id = "svf_pw_notes",
-                    name = "PW Notes",
-                    description = "Yakeen & Lakshya NEET 2027 Pure Hindi Revision Sheets",
-                    isPinned = false,
-                    subjectTag = "Notes",
-                    createdAtMillis = now + 2
-                ),
-                StudyVaultFolderEntity(
-                    id = "svf_flow_chart",
-                    name = "Flow Chart",
-                    description = "NCERT Biology & Organic Reaction Mind-Maps & Flowcharts",
-                    isPinned = false,
-                    subjectTag = "Biology",
-                    createdAtMillis = now + 3
-                ),
-                StudyVaultFolderEntity(
-                    id = "svf_physics_modules",
-                    name = "Physics Modules",
-                    description = "Mechanics, Electrodynamics & Modern Physics Formula + Trap Packs",
-                    isPinned = false,
-                    subjectTag = "Physics",
-                    createdAtMillis = now + 4
-                )
+                StudyVaultFolderEntity("svf_allen_modules", "Allen Modules", "Kota Classroom & Leader Target NEET 2027 Chapterwise PDFs", isPinned = true, subjectTag = "Modules", createdAtMillis = now),
+                StudyVaultFolderEntity("svf_allen_notes", "Allen Notes", "Kota Star Batch Handwritten Hindi Medium Class Notes", isPinned = true, subjectTag = "Notes", createdAtMillis = now + 1),
+                StudyVaultFolderEntity("svf_pw_notes", "PW Notes", "Yakeen & Lakshya NEET 2027 Pure Hindi Revision Sheets", isPinned = false, subjectTag = "Notes", createdAtMillis = now + 2),
+                StudyVaultFolderEntity("svf_flow_chart", "Flow Chart", "NCERT Biology & Organic Reaction Mind-Maps & Flowcharts", isPinned = false, subjectTag = "Biology", createdAtMillis = now + 3),
+                StudyVaultFolderEntity("svf_physics_modules", "Physics Modules", "Mechanics, Electrodynamics & Modern Physics Formula + Trap Packs", isPinned = false, subjectTag = "Physics", createdAtMillis = now + 4)
             )
             folders.forEach { vaultDao.upsertStudyVaultFolder(it) }
 
@@ -2575,12 +2942,12 @@ class DinuViewModel(
                     customTopic = "Kirchhoff's Law & Meter Bridge Traps",
                     pageCount = 20,
                     scanCount = 1,
-                    extractedText = "किरचॉफ का प्रथम नियम (KCL) आवेश संरक्षण पर तथा द्वितीय नियम (KVL) ऊर्जा संरक्षण पर आधारित है। व्हीटस्टोन सेतु संतुलन में P/Q = R/S होता है तथा गैल्वेनोमीटर व बैटरी की स्थिति परस्पर बदलने पर संतुलन बिंदु अपरिवर्तित रहता है।",
+                    extractedText = "किरचॉफ का प्रथम नियम (KCL) आवेश संरक्षण पर तथा द्वितीय नियम (KVL) ऊर्जा संरक्षण पर आधारित है।",
                     questionsJson = NeetQuestionJsonCodec.encode(phyQs),
                     questionCount = 340,
-                    detailedNotesHindi = "📘 Detailed Hindi Notes: Current Electricity\n\n• अपवाह वेग (Drift Velocity): v_d = eEτ/m तथा विद्युत धारा I = neAv_d।\n• किरचॉफ का संधि नियम (ΣI = 0) आवेश संरक्षण तथा लूप नियम (ΣΔV = 0) ऊर्जा संरक्षण को व्यक्त करता है।\n• अर्धचालकों एवं विद्युत्-अपघट्यों के लिए ताप गुणांक (α) ऋणात्मक होता है, जबकि धातुओं के लिए धनात्मक होता है।",
-                    shortNotesHindi = "⚡ 1-Page Short Notes: Current Electricity\n\n• ओम का नियम (सदिश रूप): J = σE\n• प्रतिरोध: R = ρL/A; तार को n गुना खींचने पर R' = n²R\n• सेल का टर्मिनल विभवांतर: डिस्चार्जिंग में V = E - Ir; चार्जिंग में V = E + Ir\n• अधिकतम शक्ति प्रमेय: जब बाह्य प्रतिरोध R = आंतरिक प्रतिरोध r हो, तब P_max = E²/(4r)",
-                    exceptionsHindi = "🚨 Special Exceptions & NTA Traps: Current Electricity\n\n1. व्हीटस्टोन सेतु में सेल और धारामापी (Galvanometer) को आपस में बदल देने पर शून्य विक्षेप (Null Point) की स्थिति पर कोई प्रभाव नहीं पड़ता!\n2. मिश्रधातुओं (मैंगनिन, कॉन्स्टेंटन) की प्रतिरोधकता उच्च होती है तथा ताप गुणांक (α) नगण्य (~0) होता है।",
+                    detailedNotesHindi = "📘 Detailed Hindi Notes: Current Electricity\n\n• अपवाह वेग (Drift Velocity): v_d = eEτ/m तथा विद्युत धारा I = neAv_d।",
+                    shortNotesHindi = "⚡ 1-Page Short Notes: Current Electricity\n\n• ओम का नियम (सदिश रूप): J = σE\n• प्रतिरोध: R = ρL/A",
+                    exceptionsHindi = "🚨 Special Exceptions & NTA Traps: Current Electricity\n\n1. व्हीटस्टोन सेतु में सेल और धारामापी को आपस में बदल देने पर शून्य विक्षेप पर कोई प्रभाव नहीं पड़ता!",
                     notesCount = 1,
                     shortNotesCount = 1,
                     exceptionsCount = 1,
@@ -2596,12 +2963,12 @@ class DinuViewModel(
                     customTopic = "CFT, Synergic Bonding & Isomerism Exceptions",
                     pageCount = 16,
                     scanCount = 2,
-                    extractedText = "स्पेक्ट्रोकैमिकल श्रेणी में CO तथा CN⁻ प्रबल क्षेत्र लिगैंड हैं। धातु कार्बोनिलों में σ और π दोनों बंधों के कारण सिनर्जिक प्रभाव उत्पन्न होता है जिससे C-O बंध कोटि घटती है और बंध लंबाई बढ़ती है।",
+                    extractedText = "स्पेक्ट्रोकैमिकल श्रेणी में CO तथा CN⁻ प्रबल क्षेत्र लिगैंड हैं।",
                     questionsJson = NeetQuestionJsonCodec.encode(chemQs),
                     questionCount = 280,
-                    detailedNotesHindi = "📘 Detailed Hindi Notes: Coordination Compounds\n\n• वर्नर सिद्धांत: प्राथमिक संयोजकता आयननीय (ऑक्सीकरण अवस्था) तथा द्वितीयक संयोजकता अनआयननीय (समन्वय संख्या) होती है।\n• क्रिस्टल क्षेत्र विपाटन: अष्टफलकीय संकुलों में t₂g नीचे व e_g ऊपर रहता है; चतुष्फलकीय में Δ_t = (4/9) Δ_o।",
-                    shortNotesHindi = "⚡ 1-Page Short Notes: Coordination Compounds\n\n• चुंबकीय आघूर्ण: μ = √[n(n+2)] BM\n• प्रबल लिगैंड (CO, CN⁻, en): युग्मन करते हैं (Low Spin)\n• दुर्बल लिगैंड (I⁻, Br⁻, Cl⁻, F⁻, H₂O): युग्मन नहीं करते (High Spin)\n• विल्किंसन उत्प्रेरक: [RhCl(PPh₃)₃] (ऐल्कीनों का हाइड्रोजनीकरण)",
-                    exceptionsHindi = "🚨 Special Exceptions & NTA Traps: Coordination Compounds\n\n1. [Ni(CO)₄] में Ni(0) होता है और प्रबल लिगैंड CO के कारण 4s² इलेक्ट्रॉन 3d में युग्मित होकर sp³ (चतुष्फलकीय, प्रतिचुंबकीय) बनाते हैं — वर्ग समतलीय (dsp²) नहीं!\n2. ज्यामितीय समावयवता वर्ग समतलीय (MA₂B₂) में मिलती है, नियमित चतुष्फलकीय संकुलों में कभी नहीं!",
+                    detailedNotesHindi = "📘 Detailed Hindi Notes: Coordination Compounds\n\n• वर्नर सिद्धांत: प्राथमिक संयोजकता आयननीय तथा द्वितीयक संयोजकता अनआयननीय होती है।",
+                    shortNotesHindi = "⚡ 1-Page Short Notes: Coordination Compounds\n\n• चुंबकीय आघूर्ण: μ = √[n(n+2)] BM",
+                    exceptionsHindi = "🚨 Special Exceptions & NTA Traps: Coordination Compounds\n\n1. [Ni(CO)₄] में Ni(0) sp³ (चतुष्फलकीय, प्रतिचुंबकीय) बनाता है — dsp² नहीं!",
                     notesCount = 1,
                     shortNotesCount = 1,
                     exceptionsCount = 1,
@@ -2617,12 +2984,12 @@ class DinuViewModel(
                     customTopic = "Lac Operon & RNA Polymerases I, II, III",
                     pageCount = 24,
                     scanCount = 3,
-                    extractedText = "ससीमकेंद्रकी में RNA पॉलीमरेज़-I rRNA (28S, 18S, 5.8S) का, पॉलीमरेज़-II hnRNA का, तथा पॉलीमरेज़-III tRNA, 5S rRNA एवं snRNA का अनुलेखन करता है।",
+                    extractedText = "ससीमकेंद्रकी में RNA पॉलीमरेज़-I rRNA का तथा पॉलीमरेज़-III tRNA व 5S rRNA का अनुलेखन करता है।",
                     questionsJson = NeetQuestionJsonCodec.encode(bioQs),
                     questionCount = 410,
-                    detailedNotesHindi = "📘 Detailed Hindi Notes: Molecular Basis of Inheritance\n\n• DNA द्वि-कुंडली मॉडल: दो पॉलीन्यूक्लियोटाइड शृंखलाएँ प्रतिसमानांतर (5'→3' एवं 3'→5') होती हैं।\n• मेसेल्सन एवं स्टाहल (1958) ने ¹⁵NH₄Cl तथा CsCl घनत्व प्रवणता अपकेंद्रण द्वारा अर्ध-संरक्षी प्रतिकृति सिद्ध की।",
-                    shortNotesHindi = "⚡ 1-Page Short Notes: Molecular Basis of Inheritance\n\n• चारगैफ नियम: A + G = T + C (केवल dsDNA के लिए मान्य, ssDNA या RNA के लिए नहीं!)\n• प्रारंभन प्रकूट: AUG (मेथियोनीन को भी कोड करता है)\n• समापन प्रकूट: UAA, UAG, UGA\n• लैक ओपेरॉन: z (β-गैलेक्टोसिडेज़), y (परमिएज़), a (ट्रांसऐसीटिलेज़)",
-                    exceptionsHindi = "🚨 Special Exceptions & NTA Traps: Molecular Basis of Inheritance\n\n1. 5S rRNA का अनुलेखन RNA Polymerase-III द्वारा होता है, न कि RNA Polymerase-I द्वारा!\n2. लैक ओपेरॉन में दमनकारी प्रोटीन (Repressor) का संश्लेषण i-जीन द्वारा सदैव (Constitutively) होता रहता है।",
+                    detailedNotesHindi = "📘 Detailed Hindi Notes: Molecular Basis of Inheritance\n\n• DNA द्वि-कुंडली मॉडल: दो पॉलीन्यूक्लियोटाइड शृंखलाएँ प्रतिसमानांतर (5'→3' एवं 3'→5') होती हैं।",
+                    shortNotesHindi = "⚡ 1-Page Short Notes: Molecular Basis of Inheritance\n\n• चारगैफ नियम: A + G = T + C",
+                    exceptionsHindi = "🚨 Special Exceptions & NTA Traps: Molecular Basis of Inheritance\n\n1. 5S rRNA का अनुलेखन RNA Polymerase-III द्वारा होता है!",
                     notesCount = 1,
                     shortNotesCount = 1,
                     exceptionsCount = 1,
@@ -2635,13 +3002,8 @@ class DinuViewModel(
         }
     }
 
-    // --- Study Vault (Global Admin Links Cached Locally) CRUD ---
-    fun adminCreateStudyVaultFolder(
-        name: String,
-        description: String,
-        parentFolderId: String? = null,
-        subjectTag: String = "All"
-    ) {
+    // --- Study Vault CRUD ---
+    fun adminCreateStudyVaultFolder(name: String, description: String, parentFolderId: String? = null, subjectTag: String = "All") {
         val cleanName = name.trim()
         if (cleanName.isBlank()) {
             showToast("फ़ोल्डर का नाम दर्ज करें!")
@@ -2665,13 +3027,7 @@ class DinuViewModel(
         val cleanName = newName.trim()
         if (cleanName.isBlank()) return
         viewModelScope.launch {
-            vaultDao.upsertStudyVaultFolder(
-                folder.copy(
-                    name = cleanName,
-                    description = newDesc.trim(),
-                    subjectTag = newTag.ifBlank { folder.subjectTag }
-                )
-            )
+            vaultDao.upsertStudyVaultFolder(folder.copy(name = cleanName, description = newDesc.trim(), subjectTag = newTag.ifBlank { folder.subjectTag }))
             showToast("✏️ फ़ोल्डर '$cleanName' अपडेट किया गया!")
         }
     }
@@ -2692,23 +3048,14 @@ class DinuViewModel(
         }
     }
 
-    fun adminAddStudyVaultLink(
-        folderId: String,
-        title: String,
-        url: String,
-        subjectTag: String = "All"
-    ) {
+    fun adminAddStudyVaultLink(folderId: String, title: String, url: String, subjectTag: String = "All") {
         val cleanTitle = title.trim()
         val rawUrl = url.trim()
         if (cleanTitle.isBlank() || rawUrl.isBlank()) {
             showToast("URL का नाम और https:// लिंक दोनों दर्ज करें!")
             return
         }
-        val normalizedUrl = if (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)) {
-            rawUrl
-        } else {
-            "https://$rawUrl"
-        }
+        val normalizedUrl = if (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)) rawUrl else "https://$rawUrl"
         viewModelScope.launch {
             val link = StudyVaultLinkEntity(
                 id = "svl_${UUID.randomUUID().toString().take(8)}",
@@ -2726,11 +3073,7 @@ class DinuViewModel(
         val cleanTitle = newTitle.trim()
         val rawUrl = newUrl.trim()
         if (cleanTitle.isBlank() || rawUrl.isBlank()) return
-        val normalizedUrl = if (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)) {
-            rawUrl
-        } else {
-            "https://$rawUrl"
-        }
+        val normalizedUrl = if (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)) rawUrl else "https://$rawUrl"
         viewModelScope.launch {
             vaultDao.upsertStudyVaultLink(link.copy(title = cleanTitle, url = normalizedUrl))
             showToast("✏️ लिंक '$cleanTitle' अपडेट किया गया!")
@@ -2744,7 +3087,6 @@ class DinuViewModel(
         }
     }
 
-    // --- Admin On-The-Fly Custom Chapter Addition ---
     fun adminAddCustomChapter(subject: NeetSubject, chapterName: String) {
         val clean = chapterName.trim()
         if (clean.isBlank()) {
@@ -2763,7 +3105,7 @@ class DinuViewModel(
         }
     }
 
-    // --- AI Upload & Modules Studio (Admin-Only Superpowers) ---
+    // --- AI Upload & Modules Studio ---
     fun saveOrUpdateUploadedModule(
         existingId: String?,
         fileName: String,
@@ -2906,7 +3248,7 @@ class DinuViewModel(
 
     fun generateHindiMaterialForUploadedModule(
         moduleId: String?,
-        mode: String, // DETAILED_NOTES, SHORT_NOTES_1PAGE, EXCEPTIONS_TRAPS
+        mode: String,
         fileName: String,
         subject: NeetSubject,
         chapter: String,
@@ -3009,7 +3351,6 @@ class DinuViewModel(
         }
     }
 
-    // --- Quiz Setup Smart AI Gen / Upload + Admin Publish & Attempt Both ---
     fun generateFromQuizSetup(
         config: QuizSetupConfig,
         extractedUploadText: String = "",
