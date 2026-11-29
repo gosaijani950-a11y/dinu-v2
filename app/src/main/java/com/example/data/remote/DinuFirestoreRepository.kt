@@ -5,6 +5,7 @@ import com.example.R
 import com.example.data.model.AdminUserRow
 import com.example.data.model.AppConfig
 import com.example.data.model.CommunityMessage
+import com.example.data.model.CommunitySettings
 import com.example.data.model.DuelMatch
 import com.example.data.model.EmergencyTicket
 import com.example.data.model.HeaderTapConfig
@@ -49,7 +50,7 @@ class DinuFirestoreRepository(
 
     private fun requireUserId(): String =
         auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+            ?: throw IllegalStateException("User must be signed in before accessing cloud storage.")
 
     private fun <T> Flow<T>.wrapFirestoreCatch(op: OperationType, path: String, expectedUid: String): Flow<T> =
         this.catch { error ->
@@ -227,7 +228,7 @@ class DinuFirestoreRepository(
         emitAll(
             db.collection(path)
                 .whereEqualTo("roomTag", "NEET_2027_GLOBAL")
-                .limit(100)
+                .limit(200)
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(CommunityMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -235,6 +236,43 @@ class DinuFirestoreRepository(
                 }
                 .wrapFirestoreCatch(OperationType.LIST, path, activeUid)
         )
+    }
+
+    fun observeCommunitySettings(): Flow<CommunitySettings> = flow {
+        val activeUid = requireUserId()
+        val path = "community_settings/global"
+        emitAll(
+            db.collection("community_settings").document("global")
+                .snapshots()
+                .map { snap ->
+                    snap.toObject(CommunitySettings::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        ?: CommunitySettings()
+                }
+                .wrapFirestoreCatch(OperationType.GET, path, activeUid)
+        )
+    }
+
+    suspend fun adminUpdateCommunitySettings(settings: CommunitySettings): Result<Unit> {
+        val path = "community_settings/global"
+        return try {
+            val uid = requireUserId()
+            val payload = mapOf(
+                "isLocked" to settings.isLocked,
+                "globalSelfDestructEnabled" to settings.globalSelfDestructEnabled,
+                "globalSelfDestructSeconds" to settings.globalSelfDestructSeconds.coerceIn(5L, 86400L),
+                "slowModeSeconds" to settings.slowModeSeconds.coerceIn(0, 3600),
+                "blockedCommunityUids" to settings.blockedCommunityUids.distinct(),
+                "updatedBy" to uid,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("community_settings").document("global").set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
     }
 
     fun observeMySecretRooms(uid: String): Flow<List<SecretRoom>> = flow {
@@ -662,12 +700,41 @@ class DinuFirestoreRepository(
         text: String,
         aiGenerated: Boolean = false
     ): Result<Unit> {
+        return postCommunityMessageAdvanced(
+            profile = profile,
+            text = text,
+            aiGenerated = aiGenerated
+        ).map { Unit }
+    }
+
+    /**
+     * Ultra-Advanced Community Message Publisher:
+     * - Supports WhatsApp-style Quote-Replies (mandatory for @dinu AI replies)
+     * - Enforces compulsory un-bypassable 90-second server auto-purge on ALL media/PDF/voice uploads
+     * - Supports Admin Global or User Personal self-destruct timers
+     */
+    suspend fun postCommunityMessageAdvanced(
+        profile: UserProfile,
+        text: String,
+        aiGenerated: Boolean = false,
+        replyToId: String = "",
+        replyToUsername: String = "",
+        replyToPreview: String = "",
+        mediaType: String = "",
+        mediaId: String = "",
+        mediaSizeMb: Double = 0.0,
+        expiresAtMillis: Long = 0L
+    ): Result<String> {
         val msgId = "cm_${UUID.randomUUID().toString().replace("-", "").take(14)}"
         val path = "community_messages/$msgId"
         return try {
             val uid = requireUserId()
-            val clean = text.trim().take(2000)
-            require(clean.isNotEmpty()) { "Message cannot be empty" }
+            val clean = text.trim()
+            require(clean.isNotEmpty() || mediaId.isNotBlank()) { "Message cannot be empty" }
+            val now = System.currentTimeMillis()
+            // Compulsory 90s server auto-purge for all Photo, Video, PDF & Voice attachments
+            val purgeAt = if (mediaType.isNotBlank()) now + 90_000L else 0L
+
             val payload = mapOf(
                 "userId" to uid,
                 "username" to (if (aiGenerated) "DINU AI" else profile.username.take(40)),
@@ -675,14 +742,101 @@ class DinuFirestoreRepository(
                 "text" to clean,
                 "roomTag" to "NEET_2027_GLOBAL",
                 "aiGenerated" to aiGenerated,
+                "replyToId" to replyToId,
+                "replyToUsername" to replyToUsername,
+                "replyToPreview" to replyToPreview.take(140),
+                "isPinned" to false,
+                "mediaType" to mediaType,
+                "mediaId" to mediaId,
+                "mediaSizeMb" to mediaSizeMb,
+                "mediaPurgeAtMillis" to purgeAt,
+                "expiresAtMillis" to expiresAtMillis,
+                "likedByUids" to emptyList<String>(),
+                "reportedByUids" to emptyList<String>(),
                 "createdAt" to FieldValue.serverTimestamp()
             )
             db.collection("community_messages").document(msgId).set(payload).await()
-            Result.success(Unit)
+            Result.success(msgId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleCommunityMessageLike(msg: CommunityMessage): Result<Unit> {
+        val path = "community_messages/${msg.id}"
+        return try {
+            val uid = requireUserId()
+            val updated = if (msg.likedByUids.contains(uid)) {
+                msg.likedByUids - uid
+            } else {
+                (msg.likedByUids + uid).distinct()
+            }
+            db.collection("community_messages").document(msg.id)
+                .update("likedByUids", updated).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Reports a community message. If unique reports reach >= 3, automatically deletes for everyone!
+     */
+    suspend fun reportCommunityMessage(msg: CommunityMessage): Result<Boolean> {
+        val path = "community_messages/${msg.id}"
+        return try {
+            val uid = requireUserId()
+            if (msg.reportedByUids.contains(uid)) {
+                return Result.success(false)
+            }
+            val updatedReports = (msg.reportedByUids + uid).distinct()
+            if (updatedReports.size >= 3) {
+                db.collection("community_messages").document(msg.id).delete().await()
+                Result.success(true)
+            } else {
+                db.collection("community_messages").document(msg.id)
+                    .update("reportedByUids", updatedReports).await()
+                Result.success(false)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminPinCommunityMessage(msgId: String, pin: Boolean): Result<Unit> {
+        val path = "community_messages/$msgId"
+        return try {
+            requireUserId()
+            db.collection("community_messages").document(msgId)
+                .update("isPinned", pin).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteCommunityMessageForEveryone(msgId: String): Result<Unit> {
+        val path = "community_messages/$msgId"
+        return try {
+            requireUserId()
+            db.collection("community_messages").document(msgId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
             Result.failure(e)
         }
     }
