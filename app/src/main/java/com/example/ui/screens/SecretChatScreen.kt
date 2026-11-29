@@ -2,9 +2,11 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.MediaMetadataRetriever
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,6 +32,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -38,18 +41,26 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -59,6 +70,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -85,14 +97,18 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.data.model.CommunityMessage
+import com.example.data.model.CommunitySettings
 import com.example.data.model.SecretMessage
 import com.example.data.model.SecretRoom
 import com.example.data.model.ShieldTier
 import com.example.ui.components.UniversalVaultButton
 import com.example.ui.components.shieldColor
+import com.example.ui.theme.CobaltAccent
 import com.example.ui.theme.CyanSpark
 import com.example.ui.theme.DinuCrimson
 import com.example.ui.theme.EmeraldRank
@@ -100,29 +116,273 @@ import com.example.ui.theme.GoldShield
 import com.example.ui.theme.VioletAi
 import kotlinx.coroutines.delay
 import java.io.File
+import kotlin.math.ceil
 
 @Composable
 fun SecretChatScreen(
     currentUserId: String,
+    isAdmin: Boolean = false,
+    onlineCount: Int = 1,
     blockedUsers: Set<String>,
+    hiddenMessageIds: Set<String> = emptySet(),
+    dailyCreditsRemaining: Int = 35,
+    communitySettings: CommunitySettings = CommunitySettings(),
     communityMessages: List<CommunityMessage>,
     mySecretRooms: List<SecretRoom>,
     pomodoroPods: List<SecretRoom>,
     privateVaultRefs: Set<String> = emptySet(),
     onSaveToPrivateVault: (String, String, String, String, String, String) -> Unit = { _, _, _, _, _, _ -> },
     onSendCommunityMessage: (String) -> Unit,
+    onSendCommunityAdvanced: (
+        text: String,
+        replyTo: CommunityMessage?,
+        mediaType: String,
+        mimeType: String,
+        bytes: ByteArray?,
+        personalSelfDestructSeconds: Long
+    ) -> Unit = { text, _, _, _, _, _ -> onSendCommunityMessage(text) },
+    onToggleCommunityLike: (CommunityMessage) -> Unit = {},
+    onReportCommunityMessage: (CommunityMessage) -> Unit = {},
+    onHideCommunityForMe: (String) -> Unit = {},
+    onDeleteCommunityForEveryone: (String) -> Unit = {},
+    onAdminPinCommunityMessage: (String, Boolean) -> Unit = { _, _ -> },
+    onAdminBlockCommunityUser: (String, Boolean) -> Unit = { _, _ -> },
+    onAdminUpdateCommunitySettings: (CommunitySettings) -> Unit = {},
     onCreateSecretRoom: (String, String) -> Unit,
     onJoinSecretRoom: (String) -> Unit,
     onStartByUsernameAndCode: (String, String) -> Unit,
     onUnblockUser: (String) -> Unit,
-    onOpenSecretRoom: (SecretRoom) -> Unit
+    onOpenSecretRoom: (SecretRoom) -> Unit,
+    onShowToast: (String) -> Unit = {}
 ) {
+    val context = LocalContext.current
     var selectedSection by remember { mutableIntStateOf(0) } // 0=Community, 1=1-on-1 Secret, 2=Study Pods
     var communityInput by remember { mutableStateOf("") }
+    var replyTargetMsg by remember { mutableStateOf<CommunityMessage?>(null) }
+
+    // User Personal Self-Destruct State (Disabled/Locked when Admin Global Self-Destruct is ON)
+    var personalSelfDestructEnabled by remember { mutableStateOf(false) }
+    var personalSelfDestructSeconds by remember { mutableLongStateOf(30L) }
+    var showPersonalTimerDialog by remember { mutableStateOf(false) }
+    var customPersonalVal by remember { mutableStateOf("45") }
+    var customPersonalIsMinutes by remember { mutableStateOf(false) }
+
+    // Admin Moderation Dialog State
+    var showAdminModDialog by remember { mutableStateOf(false) }
+    var adminGlobalDestructSec by remember(communitySettings) {
+        mutableStateOf(communitySettings.globalSelfDestructSeconds.toString())
+    }
+    var adminSlowModeSec by remember(communitySettings) {
+        mutableStateOf(communitySettings.slowModeSeconds.toString())
+    }
+
+    // Slow Mode Cooldown Tracker (Admin exempt)
+    var lastSentTimestamp by remember { mutableLongStateOf(0L) }
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
+
+    val slowModeRemainingSec = if (!isAdmin && communitySettings.slowModeSeconds > 0 && lastSentTimestamp > 0L) {
+        val elapsed = ((nowMillis - lastSentTimestamp) / 1000L).toInt()
+        (communitySettings.slowModeSeconds - elapsed).coerceAtLeast(0)
+    } else {
+        0
+    }
+
+    val isUserCommunityBlocked = !isAdmin && communitySettings.blockedCommunityUids.contains(currentUserId)
+    val isCommunityLockedForUser = !isAdmin && communitySettings.isLocked
+
+    // Community Voice Recorder (<= 15 seconds)
+    var isRecordingVoice by remember { mutableStateOf(false) }
+    var recordSeconds by remember { mutableIntStateOf(0) }
+    var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var voiceFile by remember { mutableStateOf<File?>(null) }
+
+    fun finishAndSendCommunityVoice() {
+        runCatching {
+            recorder?.stop()
+            recorder?.release()
+        }
+        recorder = null
+        val duration = recordSeconds.coerceIn(1, 15)
+        isRecordingVoice = false
+        recordSeconds = 0
+        val file = voiceFile
+        voiceFile = null
+        if (file != null && file.exists()) {
+            val bytes = file.readBytes()
+            file.delete()
+            val creditsNeeded = ceil(bytes.size / (1024.0 * 1024.0)).toInt().coerceAtLeast(1)
+            if (creditsNeeded > dailyCreditsRemaining) {
+                onShowToast("⚠️ Insufficient daily media credits ($dailyCreditsRemaining/35 Cr left)")
+                return
+            }
+            onSendCommunityAdvanced(
+                "🎙️ Voice Note (${duration}s • 90s Server Auto-Purge)",
+                replyTargetMsg,
+                "VOICE",
+                "audio/mp4",
+                bytes,
+                0L
+            )
+            replyTargetMsg = null
+            lastSentTimestamp = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(isRecordingVoice) {
+        if (isRecordingVoice) {
+            recordSeconds = 0
+            while (isRecordingVoice && recordSeconds < 15) {
+                delay(1000L)
+                recordSeconds++
+            }
+            if (isRecordingVoice) finishAndSendCommunityVoice()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                recorder?.stop()
+                recorder?.release()
+            }
+        }
+    }
+
+    fun startCommunityVoice() {
+        if (dailyCreditsRemaining < 1) {
+            onShowToast("⚠️ 0/35 daily media credits remaining! Resets tomorrow.")
+            return
+        }
+        val out = File(context.cacheDir, "comm_voice_${System.currentTimeMillis()}.m4a")
+        voiceFile = out
+        val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
+        else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }
+        rec.apply {
+            setAudioSource(MediaRecorder.AudioSource.MIC)
+            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            setMaxDuration(15_000)
+            setOutputFile(out.absolutePath)
+            prepare()
+            start()
+        }
+        recorder = rec
+        isRecordingVoice = true
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startCommunityVoice()
+    }
+
+    // Photo Picker (Strict <= 1 MB)
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@rememberLauncherForActivityResult
+            if (bytes.size > 1_048_576) {
+                onShowToast("⚠️ Photo must be <= 1 MB (Selected: ${"%.2f".format(bytes.size / 1_048_576.0)} MB)")
+                return@rememberLauncherForActivityResult
+            }
+            val credits = ceil(bytes.size / 1_048_576.0).toInt().coerceAtLeast(1)
+            if (credits > dailyCreditsRemaining) {
+                onShowToast("⚠️ Needed $credits Cr, only $dailyCreditsRemaining/35 Cr left today!")
+                return@rememberLauncherForActivityResult
+            }
+            onSendCommunityAdvanced(
+                "🖼️ Photo Shared (90s Server Auto-Purge)",
+                replyTargetMsg,
+                "PHOTO",
+                "image/jpeg",
+                bytes,
+                0L
+            )
+            replyTargetMsg = null
+            lastSentTimestamp = System.currentTimeMillis()
+        }
+    }
+
+    // Video Picker (Strict <= 5 MB AND <= 5 seconds)
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@rememberLauncherForActivityResult
+            if (bytes.size > 5 * 1_048_576) {
+                onShowToast("⚠️ Video must be <= 5 MB!")
+                return@rememberLauncherForActivityResult
+            }
+            val durationMs = runCatching {
+                val retriever = MediaMetadataRetriever()
+                retriever.setDataSource(context, uri)
+                val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                retriever.release()
+                dur
+            }.getOrDefault(0L)
+            if (durationMs > 5_600L) {
+                onShowToast("⚠️ Video must be <= 5 seconds! (Selected: ${durationMs / 1000}s)")
+                return@rememberLauncherForActivityResult
+            }
+            val credits = ceil(bytes.size / 1_048_576.0).toInt().coerceAtLeast(1)
+            if (credits > dailyCreditsRemaining) {
+                onShowToast("⚠️ Needed $credits Cr, only $dailyCreditsRemaining/35 Cr left today!")
+                return@rememberLauncherForActivityResult
+            }
+            onSendCommunityAdvanced(
+                "🎬 Short Video (${(durationMs / 1000L).coerceAtLeast(1)}s • 90s Server Auto-Purge)",
+                replyTargetMsg,
+                "VIDEO",
+                "video/mp4",
+                bytes,
+                0L
+            )
+            replyTargetMsg = null
+            lastSentTimestamp = System.currentTimeMillis()
+        }
+    }
+
+    // PDF Picker (Strict <= 5 MB)
+    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@rememberLauncherForActivityResult
+            if (bytes.size > 5 * 1_048_576) {
+                onShowToast("⚠️ PDF must be <= 5 MB!")
+                return@rememberLauncherForActivityResult
+            }
+            val fileName = runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull() ?: "StudyNotes.pdf"
+            val credits = ceil(bytes.size / 1_048_576.0).toInt().coerceAtLeast(1)
+            if (credits > dailyCreditsRemaining) {
+                onShowToast("⚠️ Needed $credits Cr, only $dailyCreditsRemaining/35 Cr left today!")
+                return@rememberLauncherForActivityResult
+            }
+            onSendCommunityAdvanced(
+                "📄 PDF: $fileName (90s Server Auto-Purge)",
+                replyTargetMsg,
+                "PDF",
+                "application/pdf",
+                bytes,
+                0L
+            )
+            replyTargetMsg = null
+            lastSentTimestamp = System.currentTimeMillis()
+        }
+    }
+
     var showRoomDialog by remember { mutableStateOf(false) }
     var roomInput by remember { mutableStateOf("") }
     var friendUsernameInput by remember { mutableStateOf("") }
     var friendSecretCodeInput by remember { mutableStateOf("") }
+    var roomSearchQuery by remember { mutableStateOf("") }
     var createMode by remember { mutableStateOf("SECRET_CHAT") }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -149,26 +409,125 @@ fun SecretChatScreen(
 
         when (selectedSection) {
             0 -> {
-                // Global NEET 2027 Community Chat (100-msg cap) with @dinu AI
+                val visible = remember(communityMessages, blockedUsers, hiddenMessageIds, nowMillis) {
+                    communityMessages.filter { msg ->
+                        !blockedUsers.contains(msg.userId) &&
+                            !hiddenMessageIds.contains(msg.id) &&
+                            (msg.expiresAtMillis == 0L || msg.expiresAtMillis > nowMillis)
+                    }
+                }
+                val pinnedList = remember(visible) { visible.filter { it.isPinned } }
+
                 Column(modifier = Modifier.fillMaxSize()) {
+                    // Header Info + Admin Quick Moderation Strip
                     Surface(
                         color = VioletAi.copy(alpha = 0.14f),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = VioletAi, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "Latest 100 Messages • Tag @dinu for instant step-by-step AI doubt solving!",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = VioletAi, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "🟢 $onlineCount Online • Tag @dinu for AI Quote-Reply",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                if (isAdmin) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Surface(
+                                            color = (if (communitySettings.isLocked) DinuCrimson else EmeraldRank).copy(alpha = 0.2f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.clickable {
+                                                onAdminUpdateCommunitySettings(
+                                                    communitySettings.copy(isLocked = !communitySettings.isLocked)
+                                                )
+                                            }
+                                        ) {
+                                            Text(
+                                                if (communitySettings.isLocked) "🔒 Locked" else "🔓 Lock",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = if (communitySettings.isLocked) DinuCrimson else EmeraldRank,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                        Surface(
+                                            color = GoldShield.copy(alpha = 0.2f),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.clickable { showAdminModDialog = true }
+                                        ) {
+                                            Text(
+                                                "⚙️ Admin Rules",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = GoldShield,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (communitySettings.isLocked || communitySettings.globalSelfDestructEnabled || communitySettings.slowModeSeconds > 0) {
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (communitySettings.isLocked) {
+                                        Text("🔒 Community Locked by Admin", style = MaterialTheme.typography.labelSmall, color = DinuCrimson)
+                                    }
+                                    if (communitySettings.globalSelfDestructEnabled) {
+                                        Text(
+                                            "🔥 Global Self-Destruct: ${communitySettings.globalSelfDestructSeconds}s (All Users)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = GoldShield
+                                        )
+                                    }
+                                    if (communitySettings.slowModeSeconds > 0) {
+                                        Text(
+                                            "🐢 Slow Mode: ${communitySettings.slowModeSeconds}s delay",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CyanSpark
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (pinnedList.isNotEmpty()) {
+                                val latestPin = pinnedList.last()
+                                Surface(
+                                    color = GoldShield.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Filled.PushPin, contentDescription = null, tint = GoldShield, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "Pinned (@${latestPin.username}): ${latestPin.text}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
+                    // Community Messages List
                     LazyColumn(
                         modifier = Modifier
                             .weight(1f)
@@ -176,7 +535,6 @@ fun SecretChatScreen(
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        val visible = communityMessages.filterNot { blockedUsers.contains(it.userId) }
                         if (visible.isEmpty()) {
                             item {
                                 Text(
@@ -189,10 +547,23 @@ fun SecretChatScreen(
                             items(visible, key = { it.id }) { msg ->
                                 val tier = ShieldTier.fromString(msg.shieldTier)
                                 val accent = if (msg.aiGenerated) VioletAi else shieldColor(tier)
+                                val isMine = msg.userId == currentUserId
+                                val mediaPurged = msg.mediaPurgeAtMillis in 1..nowMillis
+                                val mediaSecLeft = if (msg.mediaPurgeAtMillis > nowMillis) {
+                                    ((msg.mediaPurgeAtMillis - nowMillis) / 1000L).toInt()
+                                } else 0
+                                val msgSecLeft = if (msg.expiresAtMillis > nowMillis) {
+                                    ((msg.expiresAtMillis - nowMillis) / 1000L).toInt()
+                                } else 0
+
                                 Card(
                                     shape = RoundedCornerShape(14.dp),
                                     colors = CardDefaults.cardColors(
-                                        containerColor = if (msg.aiGenerated) VioletAi.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface
+                                        containerColor = when {
+                                            msg.aiGenerated -> VioletAi.copy(alpha = 0.15f)
+                                            msg.isPinned -> GoldShield.copy(alpha = 0.12f)
+                                            else -> MaterialTheme.colorScheme.surface
+                                        }
                                     ),
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -204,12 +575,20 @@ fun SecretChatScreen(
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                text = if (msg.aiGenerated) "🤖 DINU AI Mentor" else "@${msg.username} • ${tier.badgeLabel}",
-                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                                color = accent,
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 modifier = Modifier.weight(1f)
-                                            )
+                                            ) {
+                                                Text(
+                                                    text = if (msg.aiGenerated) "🤖 DINU AI Mentor" else "@${msg.username} • ${tier.badgeLabel}",
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                    color = accent
+                                                )
+                                                if (msgSecLeft > 0) {
+                                                    Text("⏱ ${msgSecLeft}s", style = MaterialTheme.typography.labelSmall, color = DinuCrimson)
+                                                }
+                                            }
                                             UniversalVaultButton(
                                                 isInVault = privateVaultRefs.contains("comm_${msg.id}"),
                                                 onClick = {
@@ -226,46 +605,361 @@ fun SecretChatScreen(
                                                 testTag = "vault_btn_comm_${msg.id}"
                                             )
                                         }
+
+                                        // WhatsApp-Style Quoted Reply Preview
+                                        if (msg.replyToId.isNotBlank() && msg.replyToPreview.isNotBlank()) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .border(1.dp, CobaltAccent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                            ) {
+                                                Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                                                    Text(
+                                                        text = "↩️ @${msg.replyToUsername.ifBlank { "Aspirant" }}",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = CobaltAccent
+                                                    )
+                                                    Text(
+                                                        text = msg.replyToPreview,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        // Media / PDF / Voice Status Chip (Un-bypassable 90s Server Purge)
+                                        if (msg.mediaType.isNotBlank()) {
+                                            Surface(
+                                                color = (if (mediaPurged) DinuCrimson else CyanSpark).copy(alpha = 0.15f),
+                                                shape = RoundedCornerShape(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (mediaPurged) {
+                                                        "🗑️ ${msg.mediaType} deleted from server after 90s (Kept in local phone cache)"
+                                                    } else {
+                                                        "📎 ${msg.mediaType} • Server auto-deletes in ${mediaSecLeft}s"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (mediaPurged) DinuCrimson else CyanSpark,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+
                                         Text(msg.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+
+                                        // Action Bar: Quote Reply, Helpful Like, 3-Report Auto-Delete, Delete, Admin Pin/Block
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            TextButton(
+                                                onClick = { replyTargetMsg = msg },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                modifier = Modifier.height(30.dp)
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(3.dp))
+                                                Text("Reply", style = MaterialTheme.typography.labelSmall)
+                                            }
+
+                                            val iLiked = msg.likedByUids.contains(currentUserId)
+                                            TextButton(
+                                                onClick = { onToggleCommunityLike(msg) },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                modifier = Modifier.height(30.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Filled.ThumbUp,
+                                                    contentDescription = "Helpful",
+                                                    tint = if (iLiked) EmeraldRank else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Spacer(Modifier.width(3.dp))
+                                                Text(
+                                                    "Helpful (${msg.likedByUids.size})",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (iLiked) EmeraldRank else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+
+                                            if (!isMine && !msg.aiGenerated) {
+                                                val iReported = msg.reportedByUids.contains(currentUserId)
+                                                TextButton(
+                                                    onClick = { onReportCommunityMessage(msg) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                    modifier = Modifier.height(30.dp)
+                                                ) {
+                                                    Icon(
+                                                        Icons.Filled.Flag,
+                                                        contentDescription = "Report",
+                                                        tint = if (iReported) DinuCrimson else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                    Spacer(Modifier.width(3.dp))
+                                                    Text(
+                                                        "Report (${msg.reportedByUids.size}/3)",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (iReported) DinuCrimson else MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+
+                                            if (isMine || isAdmin) {
+                                                TextButton(
+                                                    onClick = { onHideCommunityForMe(msg.id) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                    modifier = Modifier.height(30.dp)
+                                                ) {
+                                                    Text("Del Me", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                                TextButton(
+                                                    onClick = { onDeleteCommunityForEveryone(msg.id) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                    modifier = Modifier.height(30.dp)
+                                                ) {
+                                                    Icon(Icons.Filled.Delete, contentDescription = null, tint = DinuCrimson, modifier = Modifier.size(14.dp))
+                                                    Text("Del All", style = MaterialTheme.typography.labelSmall, color = DinuCrimson)
+                                                }
+                                            }
+
+                                            if (isAdmin) {
+                                                TextButton(
+                                                    onClick = { onAdminPinCommunityMessage(msg.id, !msg.isPinned) },
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                    modifier = Modifier.height(30.dp)
+                                                ) {
+                                                    Text(if (msg.isPinned) "Unpin" else "📌 Pin", style = MaterialTheme.typography.labelSmall, color = GoldShield)
+                                                }
+                                                if (!isMine && !msg.aiGenerated) {
+                                                    val isBlocked = communitySettings.blockedCommunityUids.contains(msg.userId)
+                                                    TextButton(
+                                                        onClick = { onAdminBlockCommunityUser(msg.userId, !isBlocked) },
+                                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                        modifier = Modifier.height(30.dp)
+                                                    ) {
+                                                        Icon(Icons.Filled.Block, contentDescription = null, tint = DinuCrimson, modifier = Modifier.size(14.dp))
+                                                        Text(if (isBlocked) "Unblock" else "Block", style = MaterialTheme.typography.labelSmall, color = DinuCrimson)
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    Row(
+                    // Bottom Composer Area (35-Credit Media Bar + Personal Self-Destruct + @dinu Quick Chip)
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface)
                             .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 92.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        OutlinedTextField(
-                            value = communityInput,
-                            onValueChange = { communityInput = it },
-                            placeholder = { Text("Ask community or @dinu...") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        IconButton(
-                            onClick = {
-                                onSendCommunityMessage(communityInput)
-                                communityInput = ""
-                            },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.primary)
-                                .testTag("send_community_button")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White)
+                        if (isUserCommunityBlocked || isCommunityLockedForUser) {
+                            Surface(
+                                color = DinuCrimson.copy(alpha = 0.15f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (isUserCommunityBlocked) "🚫 You are blocked from posting in Community by Admin."
+                                    else "🔒 Community is currently locked by Admin.",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = DinuCrimson,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        } else {
+                            if (replyTargetMsg != null) {
+                                Surface(
+                                    color = CobaltAccent.copy(alpha = 0.15f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            "↩️ Replying to @${replyTargetMsg!!.username}: ${replyTargetMsg!!.text}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        IconButton(onClick = { replyTargetMsg = null }, modifier = Modifier.size(24.dp)) {
+                                            Icon(Icons.Filled.Close, contentDescription = "Cancel Reply", modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 35-Credit Counter + Self-Destruct Pill + @dinu Chip + Photo/Video/PDF/Voice Buttons
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Surface(color = GoldShield.copy(alpha = 0.16f), shape = RoundedCornerShape(50)) {
+                                    Text(
+                                        "⚡ $dailyCreditsRemaining/35 Cr (1Cr=1MB)",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = GoldShield,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+
+                                val adminForced = communitySettings.globalSelfDestructEnabled
+                                FilterChip(
+                                    selected = adminForced || personalSelfDestructEnabled,
+                                    enabled = !adminForced,
+                                    onClick = { showPersonalTimerDialog = true },
+                                    label = {
+                                        Text(
+                                            if (adminForced) "🔥 Admin ${communitySettings.globalSelfDestructSeconds}s"
+                                            else if (personalSelfDestructEnabled) "⏱️ ${personalSelfDestructSeconds}s"
+                                            else "⏱️ Self-Destruct",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                )
+
+                                FilterChip(
+                                    selected = communityInput.contains("@dinu", ignoreCase = true),
+                                    onClick = {
+                                        if (!communityInput.contains("@dinu", ignoreCase = true)) {
+                                            communityInput = "@dinu $communityInput".trimStart()
+                                        }
+                                    },
+                                    label = { Text("@dinu AI", style = MaterialTheme.typography.labelSmall, color = VioletAi) }
+                                )
+
+                                IconButton(
+                                    onClick = { photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Filled.PhotoLibrary, contentDescription = "Photo <=1MB", tint = CyanSpark, modifier = Modifier.size(18.dp))
+                                }
+
+                                IconButton(
+                                    onClick = { videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Filled.Videocam, contentDescription = "Video <=5MB/5s", tint = VioletAi, modifier = Modifier.size(18.dp))
+                                }
+
+                                IconButton(
+                                    onClick = { pdfPicker.launch(arrayOf("application/pdf")) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Filled.PictureAsPdf, contentDescription = "PDF <=5MB", tint = GoldShield, modifier = Modifier.size(18.dp))
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        if (isRecordingVoice) finishAndSendCommunityVoice()
+                                        else {
+                                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                            if (granted) startCommunityVoice()
+                                            else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        if (isRecordingVoice) Icons.Filled.Stop else Icons.Filled.Mic,
+                                        contentDescription = "Voice <=15s",
+                                        tint = if (isRecordingVoice) DinuCrimson else EmeraldRank,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = communityInput,
+                                    onValueChange = { communityInput = it },
+                                    placeholder = {
+                                        Text(
+                                            if (isRecordingVoice) "Recording voice (${recordSeconds}/15s)..."
+                                            else "Ask community or @dinu..."
+                                        )
+                                    },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                if (slowModeRemainingSec > 0) {
+                                    Surface(
+                                        color = DinuCrimson.copy(alpha = 0.2f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.height(48.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp)) {
+                                            Text("${slowModeRemainingSec}s", color = DinuCrimson, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                } else {
+                                    IconButton(
+                                        onClick = {
+                                            if (communityInput.isNotBlank()) {
+                                                val destructSec = when {
+                                                    communitySettings.globalSelfDestructEnabled && !isAdmin ->
+                                                        communitySettings.globalSelfDestructSeconds
+                                                    personalSelfDestructEnabled -> personalSelfDestructSeconds
+                                                    else -> 0L
+                                                }
+                                                onSendCommunityAdvanced(
+                                                    communityInput,
+                                                    replyTargetMsg,
+                                                    "",
+                                                    "",
+                                                    null,
+                                                    destructSec
+                                                )
+                                                communityInput = ""
+                                                replyTargetMsg = null
+                                                lastSentTimestamp = System.currentTimeMillis()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MaterialTheme.colorScheme.primary)
+                                            .testTag("send_community_button")
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
             1 -> {
-                // 1-on-1 Secret Chat Rooms + Direct Username & Secret Code Connect + Unblock Controls
+                // 1-on-1 Secret Chat Rooms + Direct Username & Secret Code Connect + Search + Unblock Controls
+                val chatRooms = remember(mySecretRooms, roomSearchQuery) {
+                    val base = mySecretRooms.filter { it.roomMode == "SECRET_CHAT" }
+                    if (roomSearchQuery.isBlank()) base
+                    else base.filter {
+                        it.title.contains(roomSearchQuery, ignoreCase = true) ||
+                            it.roomCode.contains(roomSearchQuery, ignoreCase = true) ||
+                            it.id.contains(roomSearchQuery, ignoreCase = true)
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 104.dp),
@@ -291,6 +985,17 @@ fun SecretChatScreen(
                                 Text("Room")
                             }
                         }
+                    }
+
+                    item {
+                        OutlinedTextField(
+                            value = roomSearchQuery,
+                            onValueChange = { roomSearchQuery = it },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            label = { Text("Search existing rooms by @username or room code") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
 
                     item {
@@ -348,7 +1053,6 @@ fun SecretChatScreen(
                         }
                     }
 
-                    val chatRooms = mySecretRooms.filter { it.roomMode == "SECRET_CHAT" }
                     if (chatRooms.isEmpty()) {
                         item {
                             Card(
@@ -425,6 +1129,151 @@ fun SecretChatScreen(
                 }
             }
         }
+    }
+
+    // User Personal Self-Destruct Timer Dialog
+    if (showPersonalTimerDialog) {
+        AlertDialog(
+            onDismissRequest = { showPersonalTimerDialog = false },
+            title = { Text("⏱️ Personal Message Self-Destruct") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Enable Auto-Delete on My Messages")
+                        Switch(checked = personalSelfDestructEnabled, onCheckedChange = { personalSelfDestructEnabled = it })
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(5L, 10L, 15L, 30L, 60L).forEach { sec ->
+                            FilterChip(
+                                selected = personalSelfDestructEnabled && personalSelfDestructSeconds == sec,
+                                onClick = {
+                                    personalSelfDestructEnabled = true
+                                    personalSelfDestructSeconds = sec
+                                },
+                                label = { Text("${sec}s") }
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = customPersonalVal,
+                            onValueChange = { customPersonalVal = it.filter { c -> c.isDigit() }.take(4) },
+                            label = { Text("Custom") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = !customPersonalIsMinutes,
+                            onClick = { customPersonalIsMinutes = false },
+                            label = { Text("Sec") }
+                        )
+                        FilterChip(
+                            selected = customPersonalIsMinutes,
+                            onClick = { customPersonalIsMinutes = true },
+                            label = { Text("Min") }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val raw = customPersonalVal.toLongOrNull()?.coerceAtLeast(1L) ?: 30L
+                    if (personalSelfDestructEnabled) {
+                        personalSelfDestructSeconds = if (customPersonalIsMinutes) raw * 60L else raw
+                    }
+                    showPersonalTimerDialog = false
+                }) { Text("Apply") }
+            },
+            dismissButton = { TextButton(onClick = { showPersonalTimerDialog = false }) { Text("Close") } }
+        )
+    }
+
+    // Admin Community Rules Dialog (Compulsory Global Self-Destruct + Slow Mode + Lock)
+    if (showAdminModDialog && isAdmin) {
+        var draftLocked by remember(communitySettings) { mutableStateOf(communitySettings.isLocked) }
+        var draftGlobalDestruct by remember(communitySettings) { mutableStateOf(communitySettings.globalSelfDestructEnabled) }
+        var draftIsMinutes by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showAdminModDialog = false },
+            title = { Text("🛡️ Admin Community Controls") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("🔒 Lock Community (Students Can't Post)")
+                        Switch(checked = draftLocked, onCheckedChange = { draftLocked = it })
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("🔥 Compulsory Self-Destruct (All Non-Admin)")
+                        Switch(checked = draftGlobalDestruct, onCheckedChange = { draftGlobalDestruct = it })
+                    }
+                    if (draftGlobalDestruct) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("5", "10", "15", "30", "60").forEach { preset ->
+                                FilterChip(
+                                    selected = !draftIsMinutes && adminGlobalDestructSec == preset,
+                                    onClick = { draftIsMinutes = false; adminGlobalDestructSec = preset },
+                                    label = { Text("${preset}s") }
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = adminGlobalDestructSec,
+                                onValueChange = { adminGlobalDestructSec = it.filter { c -> c.isDigit() }.take(4) },
+                                label = { Text("Custom Timer") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilterChip(selected = !draftIsMinutes, onClick = { draftIsMinutes = false }, label = { Text("Sec") })
+                            FilterChip(selected = draftIsMinutes, onClick = { draftIsMinutes = true }, label = { Text("Min") })
+                        }
+                    }
+                    OutlinedTextField(
+                        value = adminSlowModeSec,
+                        onValueChange = { adminSlowModeSec = it.filter { c -> c.isDigit() }.take(4) },
+                        leadingIcon = { Icon(Icons.Filled.Speed, contentDescription = null) },
+                        label = { Text("🐢 Slow Mode Cooldown (Seconds, 0 = Off)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val rawDestruct = adminGlobalDestructSec.toLongOrNull()?.coerceAtLeast(5L) ?: 30L
+                    val totalDestructSec = if (draftIsMinutes) rawDestruct * 60L else rawDestruct
+                    val slowSec = adminSlowModeSec.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    onAdminUpdateCommunitySettings(
+                        communitySettings.copy(
+                            isLocked = draftLocked,
+                            globalSelfDestructEnabled = draftGlobalDestruct,
+                            globalSelfDestructSeconds = totalDestructSec,
+                            slowModeSeconds = slowSec
+                        )
+                    )
+                    showAdminModDialog = false
+                }) { Text("Save & Enforce Live") }
+            },
+            dismissButton = { TextButton(onClick = { showAdminModDialog = false }) { Text("Cancel") } }
+        )
     }
 
     if (showRoomDialog) {
@@ -612,7 +1461,6 @@ fun SecretRoomDetailScreen(
     val visibleMsgs = messages.filterNot { hiddenMessageIds.contains(it.id) || blockedUsers.contains(it.senderId) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Room Header with Presence + Typing + Code + Whiteboard toggle
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
             modifier = Modifier.fillMaxWidth()
@@ -638,7 +1486,6 @@ fun SecretRoomDetailScreen(
                     }
                 }
 
-                // Self-Destruct Timer Chips & Slash Commands
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -665,7 +1512,6 @@ fun SecretRoomDetailScreen(
         }
 
         if (showWhiteboard) {
-            // Figma-Style Co-Solving Whiteboard Canvas
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -840,7 +1686,6 @@ fun SecretRoomDetailScreen(
             }
         }
 
-        // Strict Media Bar: Photo (<1MB, max 10), Voice (<=15s), Video (<=5s, <5MB) -> 90s server auto-purge
         Row(
             modifier = Modifier
                 .fillMaxWidth()
