@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.LocalAuthSession
+import com.example.ui.screens.AdminPinDialog
 import com.example.ui.theme.DinuCrimson
 import com.example.ui.theme.EmeraldRank
 import com.example.ui.theme.GoldShield

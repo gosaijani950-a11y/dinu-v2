@@ -1,25 +1,32 @@
 package com.example.data.remote
 
 import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
+import com.example.BuildConfig
+import com.example.data.model.AiRuntimeConfig
 import com.example.data.model.MasteryLevel
 import com.example.data.model.NeetQuestion
 import com.example.data.model.NeetSubject
 import com.example.data.model.QuestionBasis
-import com.example.data.model.StudioDifficultyTier
 import com.example.data.model.StudioGenerationRequest
-import com.google.firebase.Firebase
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 sealed interface AiUiState {
     data object Idle : AiUiState
@@ -37,46 +44,307 @@ data class GeneratedThreeDAsset(
     val hotspotLabelsHindi: List<String>
 )
 
-class DinuAiRepository {
+class DinuAiRepository(
+    @Volatile var workerClient: CloudflareWorkerClient? = null
+) {
 
     companion object {
         private const val TAG = "DinuAiRepo"
-        private const val MODEL_NAME = "gemini-3.8-flash"
-        private const val MAX_INLINE_BYTES = 14 * 1024 * 1024
-    }
 
-    private val generalModel by lazy {
-        Firebase.ai.generativeModel(modelName = MODEL_NAME)
-    }
+        fun stripMarkdownCodeFences(raw: String): String {
+            var s = raw.trim()
+            if (s.startsWith("```json", ignoreCase = true)) s = s.removePrefix("```json").trim()
+            else if (s.startsWith("```html", ignoreCase = true)) s = s.removePrefix("```html").trim()
+            else if (s.startsWith("```")) s = s.removePrefix("```").trim()
+            if (s.endsWith("```")) s = s.removeSuffix("```").trim()
+            return s
+        }
 
-    private val quizSchema = Schema.obj(
-        properties = mapOf(
-            "questions" to Schema.array(
-                items = Schema.obj(
-                    properties = mapOf(
-                        "subject" to Schema.enumeration(listOf("PHYSICS", "CHEMISTRY", "BOTANY", "ZOOLOGY")),
-                        "chapter" to Schema.string(description = "Official NCERT chapter name in English (e.g., Rotational Motion, Thermodynamics, Chemical Bonding)"),
-                        "basis" to Schema.enumeration(listOf("CONCEPT", "NCERT_LINE", "ASSERTION_REASON", "STATEMENT_1_2", "MULTI_STATEMENT", "NUMERICAL_TRAP", "MATCH_FOLLOWING")),
-                        "stem" to Schema.string(description = "Ultra-Advanced NEET 2027 question stem in 100% pure, typo-free Hindi Medium (Devanagari script)"),
-                        "options" to Schema.array(items = Schema.string(), description = "Exactly 4 options in 100% pure, accurate Hindi Medium"),
-                        "correctIndex" to Schema.integer(description = "0-based index 0..3"),
-                        "ncertRef" to Schema.string(description = "Exact NCERT Class and Chapter/Page reference in pure Hindi Medium"),
-                        "explanation" to Schema.string(description = "Thorough step-by-step NEET solution and trap breakdown in 100% pure Hindi Medium"),
-                        "shortcutTrick" to Schema.string(description = "Exam shortcut or mnemonic in 100% pure Hindi Medium")
+        fun extractJsonArrayFromAiText(raw: String): JSONArray? {
+            val cleaned = stripMarkdownCodeFences(raw)
+            // Try direct array
+            runCatching { return JSONArray(cleaned) }
+            // Try object wrapping questions array
+            runCatching {
+                val obj = JSONObject(cleaned)
+                obj.optJSONArray("questions")?.let { return it }
+            }
+            // Slice first '[' to last ']'
+            val startIdx = cleaned.indexOf('[')
+            val endIdx = cleaned.lastIndexOf(']')
+            if (startIdx >= 0 && endIdx > startIdx) {
+                runCatching { return JSONArray(cleaned.substring(startIdx, endIdx + 1)) }
+            }
+            return null
+        }
+
+        fun extractJsonObjectFromAiText(raw: String): JSONObject? {
+            val cleaned = stripMarkdownCodeFences(raw)
+            runCatching { return JSONObject(cleaned) }
+            val startIdx = cleaned.indexOf('{')
+            val endIdx = cleaned.lastIndexOf('}')
+            if (startIdx >= 0 && endIdx > startIdx) {
+                runCatching { return JSONObject(cleaned.substring(startIdx, endIdx + 1)) }
+            }
+            return null
+        }
+
+        fun parseMcqsFromJsonText(
+            rawText: String,
+            defaultSubject: NeetSubject = NeetSubject.BOTANY,
+            defaultChapter: String = "NCERT Chapter",
+            defaultLevel: MasteryLevel = MasteryLevel.RANK_BOOSTER,
+            defaultBasis: QuestionBasis = QuestionBasis.CONCEPT
+        ): List<NeetQuestion> {
+            val arr = extractJsonArrayFromAiText(rawText) ?: return emptyList()
+            val out = mutableListOf<NeetQuestion>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val stem = o.optString("stem").ifBlank { o.optString("question") }.trim()
+                if (stem.isBlank()) continue
+
+                val opts = mutableListOf<String>()
+                val optsArr = o.optJSONArray("options")
+                if (optsArr != null) {
+                    for (k in 0 until minOf(4, optsArr.length())) {
+                        opts.add(optsArr.optString(k).trim())
+                    }
+                }
+                if (opts.size < 4) {
+                    val keys = listOf("optionA", "optionB", "optionC", "optionD")
+                    keys.forEachIndexed { idx, key ->
+                        if (opts.size <= idx) {
+                            val v = o.optString(key).trim()
+                            if (v.isNotBlank()) opts.add(v)
+                        }
+                    }
+                }
+                while (opts.size < 4) {
+                    opts.add("विकल्प ${'A' + opts.size}")
+                }
+
+                val subjStr = o.optString("subject", defaultSubject.name)
+                val parsedSubj = NeetSubject.entries.firstOrNull {
+                    it.name.equals(subjStr, ignoreCase = true) || it.label.equals(subjStr, ignoreCase = true)
+                } ?: defaultSubject
+
+                val basisStr = o.optString("basis", defaultBasis.name)
+                val parsedBasis = QuestionBasis.entries.firstOrNull {
+                    it.name.equals(basisStr, ignoreCase = true) || it.label.equals(basisStr, ignoreCase = true)
+                } ?: defaultBasis
+
+                out.add(
+                    NeetQuestion(
+                        id = o.optString("id").ifBlank { "ai_${UUID.randomUUID().toString().take(8)}" },
+                        subject = parsedSubj,
+                        chapter = o.optString("chapter").ifBlank { defaultChapter },
+                        level = defaultLevel,
+                        stem = stem,
+                        options = opts.take(4),
+                        correctIndex = o.optInt("correctIndex", 0).coerceIn(0, 3),
+                        ncertRef = o.optString("ncertRef").ifBlank { "NCERT Class 11/12" },
+                        explanation = o.optString("explanation").ifBlank { "NCERT आधारित विस्तृत स्पष्टीकरण।" },
+                        shortcutTrick = o.optString("shortcutTrick").ifBlank { "⚡ NCERT की मुख्य पंक्ति से सीधे मिलान करें।" },
+                        isTrapQuestion = o.optBoolean("isTrapQuestion", false),
+                        trapHint = o.optString("trapHint", ""),
+                        basis = parsedBasis,
+                        hindiStem = o.optString("hindiStem").ifBlank { stem }
                     )
                 )
-            )
-        )
-    )
-
-    private val structuredQuizModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = MODEL_NAME,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = quizSchema
             }
+            return out
+        }
+    }
+
+    @Volatile
+    var runtimeConfig: AiRuntimeConfig = AiRuntimeConfig()
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(75, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    fun bindWorkerClient(worker: CloudflareWorkerClient) {
+        this.workerClient = worker
+    }
+
+    fun updateRuntimeConfig(config: AiRuntimeConfig) {
+        this.runtimeConfig = config
+    }
+
+    private fun resolveEffectiveApiKey(): String {
+        val adminKey = runtimeConfig.geminiApiKey.trim()
+        if (adminKey.isNotBlank() && !adminKey.startsWith("your_")) return adminKey
+        val buildKey = BuildConfig.GEMINI_API_KEY.trim()
+        if (buildKey.isNotBlank() && !buildKey.startsWith("your_")) return buildKey
+        return ""
+    }
+
+    private fun encodeBitmapPart(bitmap: Bitmap): JSONObject? = runCatching {
+        val maxDim = 1280
+        val scaled = if (bitmap.width > maxDim || bitmap.height > maxDim) {
+            val ratio = minOf(maxDim.toFloat() / bitmap.width, maxDim.toFloat() / bitmap.height)
+            Bitmap.createScaledBitmap(
+                bitmap,
+                (bitmap.width * ratio).toInt().coerceAtLeast(1),
+                (bitmap.height * ratio).toInt().coerceAtLeast(1),
+                true
+            )
+        } else bitmap
+        val baos = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        JSONObject().put(
+            "inlineData",
+            JSONObject().put("mimeType", "image/jpeg").put("data", b64)
         )
+    }.getOrNull()
+
+    fun buildMultimodalParts(
+        prompt: String,
+        attachedImage: Bitmap? = null,
+        attachmentBytes: ByteArray? = null,
+        attachmentMimeType: String? = null
+    ): JSONArray {
+        val parts = JSONArray()
+        attachedImage?.let { bmp ->
+            encodeBitmapPart(bmp)?.let { parts.put(it) }
+        }
+        if (attachmentBytes != null && attachmentBytes.isNotEmpty()) {
+            val mime = attachmentMimeType.orEmpty().lowercase().ifBlank { "application/octet-stream" }
+            if (mime.startsWith("text/") || mime.contains("csv") || mime.contains("json")) {
+                val decoded = runCatching {
+                    attachmentBytes.toString(Charsets.UTF_8).take(24_000)
+                }.getOrDefault("")
+                if (decoded.isNotBlank()) {
+                    parts.put(JSONObject().put("text", "[संलग्न दस्तावेज़ सामग्री]\n$decoded"))
+                }
+            } else if (attachmentBytes.size <= 14 * 1024 * 1024) {
+                val safeMime = when {
+                    mime.startsWith("image/") -> mime
+                    mime.startsWith("audio/") -> mime
+                    mime.startsWith("video/") -> mime
+                    mime == "application/pdf" -> "application/pdf"
+                    else -> "application/pdf"
+                }
+                val b64 = Base64.encodeToString(attachmentBytes, Base64.NO_WRAP)
+                parts.put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject().put("mimeType", safeMime).put("data", b64)
+                    )
+                )
+            }
+        }
+        parts.put(JSONObject().put("text", prompt))
+        return parts
+    }
+
+    private suspend fun callUnifiedAi(parts: JSONArray): Result<String> = withContext(Dispatchers.IO) {
+        val cfg = runtimeConfig
+        val effectiveKey = resolveEffectiveApiKey()
+        val worker = workerClient
+
+        // 1. Try Cloudflare Worker AI Relay first if enabled & configured
+        if (cfg.relayViaWorker && worker != null && worker.isConfigured) {
+            val relayRes = worker.relayAiGenerate(
+                parts = parts,
+                primaryModel = cfg.primaryModel,
+                fallbackModel = cfg.fallbackModel,
+                temperature = cfg.temperature,
+                adminKeyOverride = effectiveKey
+            )
+            if (relayRes.isSuccess) {
+                return@withContext Result.success(relayRes.getOrThrow().second)
+            } else {
+                Log.w(TAG, "Worker AI relay failed, falling back to direct Gemini if key present: ${relayRes.exceptionOrNull()?.message}")
+                if (effectiveKey.isBlank()) {
+                    val reason = relayRes.exceptionOrNull()?.message ?: "Worker unavailable"
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "DINU AI सेवा अभी उपलब्ध नहीं है ($reason)। Admin अपने Cloud & API Hub में Gemini Key या Worker Secret अपडेट कर सकते हैं।"
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Direct Gemini REST call with multi-model fallback chain (NO student API key prompt ever!)
+        if (effectiveKey.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    "DINU AI सेवा अभी Admin द्वारा सक्रिय नहीं की गई है। कृपया थोड़ी देर बाद प्रयास करें।"
+                )
+            )
+        }
+
+        val models = listOf(
+            cfg.primaryModel.ifBlank { "gemini-2.5-flash" },
+            cfg.fallbackModel.ifBlank { "gemini-2.5-flash-lite" },
+            "gemini-2.0-flash"
+        ).distinct()
+
+        var lastError = "AI server unreachable"
+        for (model in models) {
+            for (attempt in 1..2) {
+                try {
+                    val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$effectiveKey"
+                    val jsonBody = JSONObject().apply {
+                        put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                        put("generationConfig", JSONObject().apply {
+                            put("temperature", cfg.temperature)
+                        })
+                    }.toString()
+
+                    val req = Request.Builder()
+                        .url(url)
+                        .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+
+                    client.newCall(req).execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            lastError = "HTTP ${resp.code} ($model): ${bodyStr.take(180)}"
+                            if (resp.code == 429 || resp.code >= 500) {
+                                Thread.sleep(350L * attempt)
+                                return@use
+                            }
+                            return@use
+                        }
+                        val root = JSONObject(bodyStr)
+                        val candidates = root.optJSONArray("candidates")
+                        if (candidates != null && candidates.length() > 0) {
+                            val cand = candidates.getJSONObject(0)
+                            val respParts = cand.optJSONObject("content")?.optJSONArray("parts")
+                            if (respParts != null && respParts.length() > 0) {
+                                val combined = buildString {
+                                    for (i in 0 until respParts.length()) {
+                                        val t = respParts.optJSONObject(i)?.optString("text").orEmpty()
+                                        if (t.isNotBlank()) {
+                                            if (isNotEmpty()) append('\n')
+                                            append(t)
+                                        }
+                                    }
+                                }.trim()
+                                if (combined.isNotBlank()) {
+                                    return@withContext Result.success(combined)
+                                }
+                            }
+                        }
+                        lastError = "Empty AI candidate from $model"
+                    }
+                } catch (e: Exception) {
+                    lastError = e.localizedMessage ?: "Network timeout"
+                }
+            }
+        }
+        Result.failure(IllegalStateException("DINU AI अनुरोध विफल: $lastError"))
+    }
+
+    suspend fun testAiConnection(): Result<String> {
+        val parts = buildMultimodalParts("Reply in one crisp sentence in Hindi: DINU AI NEET 2027 Engine Active.")
+        return callUnifiedAi(parts)
     }
 
     fun streamDoubtAnswer(
@@ -87,142 +355,55 @@ class DinuAiRepository {
         attachmentMimeType: String? = null
     ): Flow<AiUiState> = flow {
         emit(AiUiState.Loading)
-        val accumulated = StringBuilder()
-        val isTextAttachment = attachmentBytes != null &&
-            attachmentMimeType?.startsWith("text/", ignoreCase = true) == true
-        val extractedTextNote = if (isTextAttachment && attachmentBytes != null) {
-            "\n\nAttached Document Content:\n" + attachmentBytes.decodeToString().take(45_000)
-        } else {
-            ""
-        }
-        val safeInlineBytes = if (!isTextAttachment && attachmentBytes != null && attachmentBytes.size <= MAX_INLINE_BYTES) {
-            attachmentBytes
-        } else {
-            null
-        }
-
-        val systemPrompt = """
-            You are DINU AI, an elite NEET UG 2027 Mentor (Physics, Chemistry, Botany, Zoology).
-            Mode: $modeLabel.
-            LANGUAGE & QUALITY RULES (MANDATORY):
-            1. Write your ENTIRE answer in 100% pure, grammatically accurate Hindi Medium (Devanagari script) with zero spelling mistakes or lazy transliteration.
-            2. Keep chapter/topic names and standard scientific units/formulas/symbols clear (e.g., Rotational Motion, Thermodynamics, ΔG = ΔH - TΔS).
-            3. Enforce ZERO word limit: deliver a complete, crystal-clear, step-by-step derivation/explanation, exact NCERT line reference, common NTA exam traps to avoid, and a fast memory trick.
-            Student Question / Request: $prompt$extractedTextNote
-        """.trimIndent()
-
         try {
-            withTimeout(75_000L) {
-                val inputContent = content {
-                    text(systemPrompt)
-                    if (attachedImage != null) {
-                        image(attachedImage)
-                    }
-                    if (safeInlineBytes != null && !attachmentMimeType.isNullOrBlank()) {
-                        inlineData(safeInlineBytes, attachmentMimeType)
-                    }
-                }
-                generalModel.generateContentStream(inputContent).collect { chunk ->
-                    val piece = chunk.text.orEmpty()
-                    if (piece.isNotEmpty()) {
-                        accumulated.append(piece)
-                        emit(AiUiState.Streaming(accumulated.toString()))
-                    }
-                }
+            val fullPrompt = buildString {
+                appendLine("You are DINU AI, elite NEET UG 2027 Mentor for Hindi Medium aspirants.")
+                appendLine("Mode: $modeLabel")
+                appendLine("Rules:")
+                appendLine("- Explain clearly in pure, natural Hindi with NCERT scientific terms in English brackets where helpful.")
+                appendLine("- If image, PDF, voice, or video is attached, analyze every visible formula, diagram, reaction, or spoken doubt accurately.")
+                appendLine("- Highlight high-yield NTA exam traps and give a crisp summary box at the end.")
+                appendLine("\nStudent Doubt / Prompt:\n$prompt")
             }
-            if (accumulated.isNotBlank()) {
-                emit(AiUiState.Success(accumulated.toString()))
-            } else {
-                emit(AiUiState.Error("DINU AI ने खाली उत्तर लौटाया। कृपया पुनः प्रयास करें।"))
+            val parts = buildMultimodalParts(fullPrompt, attachedImage, attachmentBytes, attachmentMimeType)
+            val result = withTimeout(70_000L) {
+                callUnifiedAi(parts).getOrThrow()
             }
+            emit(AiUiState.Success(result))
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "AI streaming timed out", e)
-            emit(AiUiState.Error("DINU AI का समय समाप्त हो गया। इंटरनेट जांचकर पुनः प्रयास करें।"))
+            emit(AiUiState.Error("DINU AI का समय समाप्त हो गया। कृपया नेटवर्क जांचकर Retry दबाएं।"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "AI streaming failed", e)
-            emit(AiUiState.Error(e.localizedMessage ?: "DINU AI अनुरोध विफल रहा।"))
+            emit(AiUiState.Error(e.localizedMessage ?: "DINU AI से उत्तर प्राप्त करने में त्रुटि हुई।"))
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     suspend fun generateSocraticHint(question: NeetQuestion): Result<String> {
-        return try {
-            val response = withTimeout(45_000L) {
-                generalModel.generateContent(
-                    "इस NEET प्रश्न के लिए 100% शुद्ध और सटीक हिंदी माध्यम में 2 वाक्यों का Socratic Hint दें, लेकिन सही विकल्प (A/B/C/D) बिल्कुल न बताएं। Chapter: ${question.chapter}. प्रश्न: ${question.stem}. NCERT Ref: ${question.ncertRef}"
-                )
-            }
-            val text = response.text?.trim()
-            if (!text.isNullOrBlank()) {
-                Result.success(text)
-            } else {
-                Result.failure(IllegalStateException("Empty hint returned."))
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Socratic hint failed", e)
-            Result.failure(e)
-        }
+        val prompt = """
+            इस NEET प्रश्न के लिए 100% शुद्ध हिंदी में 2 वाक्यों का Socratic Hint दें।
+            सीधा सही विकल्प या उत्तर न बताएं — केवल विद्यार्थी को सही NCERT अवधारणा तक सोचने में मदद करें।
+            विषय: ${question.subject.label} | अध्याय: ${question.chapter} | NCERT: ${question.ncertRef}
+            प्रश्न: ${question.stem}
+        """.trimIndent()
+        return callUnifiedAi(buildMultimodalParts(prompt))
     }
 
-    /**
-     * Context-Aware @dinu Community AI:
-     * - Reads the latest 100–200 community messages for full conversation awareness
-     * - Addresses the exact asking @username directly
-     * - Pure Hindi Medium with unrestricted explanation depth
-     */
     suspend fun generateCommunityDinuReply(
         askingUsername: String,
         doubtText: String,
         recentMessagesContext: List<String> = emptyList()
     ): Result<String> {
-        return try {
-            val cleanHandle = askingUsername.trim().removePrefix("@").ifBlank { "Student" }
-            val historySnippet = if (recentMessagesContext.isNotEmpty()) {
-                "\n\nCommunity Chat Context (Latest ${recentMessagesContext.size} messages for reference):\n" +
-                    recentMessagesContext.takeLast(200).joinToString("\n")
-            } else {
-                ""
-            }
-
-            val fullPrompt = """
-                आप NEET 2027 Student Community के आधिकारिक '@dinu' AI मेंटर हैं।
-                अनिवार्य नियम:
-                1. अपना उत्तर सीधे '@$cleanHandle' को संबोधित करते हुए शुरू करें (उदा. "@$cleanHandle, आपके प्रश्न का विस्तृत उत्तर:")।
-                2. नीचे दिए गए पिछली 100–200 चैट मैसेजेस के संदर्भ (Context) को ध्यान से पढ़ें, ताकि यदि छात्र ने किसी पिछले प्रश्न या चर्चा का फॉलो-अप पूछा है तो सटीक उत्तर मिले।
-                3. 100% शुद्ध, त्रुटिरहित हिंदी माध्यम (Devanagari script) में सटीक NCERT संदर्भ, सूत्र एवं ट्रिक सहित संपूर्ण उत्तर दें (कोई शब्द सीमा नहीं है)।
-                
-                छात्र का प्रश्न (@$cleanHandle): $doubtText$historySnippet
-            """.trimIndent()
-
-            val response = withTimeout(65_000L) {
-                generalModel.generateContent(fullPrompt)
-            }
-            val text = response.text?.trim()
-            if (!text.isNullOrBlank()) {
-                val finalOutput = if (text.contains("@$cleanHandle", ignoreCase = true)) {
-                    text
-                } else {
-                    "@$cleanHandle\n$text"
-                }
-                Result.success(finalOutput)
-            } else {
-                Result.failure(IllegalStateException("Empty @dinu reply"))
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Community @dinu failed", e)
-            Result.failure(e)
-        }
+        val ctxText = if (recentMessagesContext.isEmpty()) "" else
+            "हाल की बातचीत का संदर्भ:\n${recentMessagesContext.takeLast(5).joinToString("\n")}\n\n"
+        val prompt = """
+            आप NEET 2027 Community Chat के '@dinu' AI Mentor हैं।
+            ${ctxText}@$askingUsername का प्रश्न: $doubtText
+            कृपया 100% सटीक, सरल हिंदी में 4–6 पंक्तियों में उत्तर दें और अंत में 1 NCERT Pro Tip लिखें।
+        """.trimIndent()
+        return callUnifiedAi(buildMultimodalParts(prompt)).map { "@$askingUsername\n$it" }
     }
 
-    /**
-     * Admin "✨ AI Polish" Studio:
-     * Transforms raw PDFs, photos, documents, or pasted notes according to Admin's custom instruction prompt.
-     */
     suspend fun polishStudyMaterialWithCustomPrompt(
         sectionCategory: String,
         subject: NeetSubject,
@@ -234,120 +415,60 @@ class DinuAiRepository {
         attachmentBytes: ByteArray? = null,
         attachmentMimeType: String? = null
     ): Result<String> {
-        return try {
-            val isTextAttachment = attachmentBytes != null &&
-                attachmentMimeType?.startsWith("text/", ignoreCase = true) == true
-            val extractedDocText = if (isTextAttachment && attachmentBytes != null) {
-                "\n\nUploaded Document Text:\n" + attachmentBytes.decodeToString().take(45_000)
-            } else {
-                ""
-            }
-            val safeInlineBytes = if (!isTextAttachment && attachmentBytes != null && attachmentBytes.size <= MAX_INLINE_BYTES) {
-                attachmentBytes
-            } else {
-                null
-            }
-
-            val polishInstruction = """
-                You are the Admin AI Content Polisher for DINU NEET 2027 ($sectionCategory).
-                Subject: ${subject.label} | Chapter: $chapter \vert{} Topic:$topic
-                
-                ADMIN CUSTOM POLISH INSTRUCTION:
-                ${customAdminPrompt.ifBlank { "इस सामग्री को अल्ट्रा-शॉर्ट, उच्च-उपज (High-Yield) बुलेट-पॉइंट NEET 2027 हिंदी नोट्स में बदलें।" }}
-                
-                STRICT OUTPUT RULES:
-                1. Write the ENTIRE polished output in 100% pure, typo-free Hindi Medium (Devanagari script), keeping chapter/scientific terms and formulas crystal clear.
-                2. Organize cleanly with numbered headings, crisp bullet points, NCERT references, and exam traps so students can revise rapidly.
-                3. Do NOT truncate or add unnecessary filler—deliver the complete polished study material.
-                
-                Raw Source Material:
-                ${rawText.take(25_000)}$extractedDocText
-            """.trimIndent()
-
-            val response = withTimeout(75_000L) {
-                generalModel.generateContent(
-                    content {
-                        text(polishInstruction)
-                        if (attachedImage != null) {
-                            image(attachedImage)
-                        }
-                        if (safeInlineBytes != null && !attachmentMimeType.isNullOrBlank()) {
-                            inlineData(safeInlineBytes, attachmentMimeType)
-                        }
-                    }
-                )
-            }
-            val polished = response.text?.trim().orEmpty()
-            if (polished.isNotBlank()) Result.success(polished)
-            else Result.failure(IllegalStateException("AI Polish returned empty content."))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "AI Polish failed", e)
-            Result.failure(e)
-        }
+        val prompt = """
+            Admin AI Polish for NEET UG 2027 ($sectionCategory)
+            Subject: ${subject.label} | Chapter: $chapter | Topic: $topic
+            Admin Instruction: $customAdminPrompt
+            Raw Source Material:
+            ${rawText.take(18_000)}
+            
+            Output clean, well-structured Hindi medium study content formatted with clear headings, formulas, NCERT line citations, and memory tricks.
+        """.trimIndent()
+        val parts = buildMultimodalParts(prompt, attachedImage, attachmentBytes, attachmentMimeType)
+        return callUnifiedAi(parts)
     }
 
-    /**
-     * Admin 3D Library AI Generator:
-     * Generates a self-contained, touch-rotatable, zoomable HTML5/Canvas/Three.js 3D viewer + Hindi annotations.
-     */
     suspend fun generateInteractiveThreeDModelCode(
         subjectName: String,
         chapterName: String,
         topicName: String,
         adminPrompt: String
     ): Result<GeneratedThreeDAsset> {
-        return try {
-            val prompt = """
-                Create an interactive, self-contained HTML5 + Canvas/WebGL 3D educational visualization for NEET UG 2027.
-                Subject: $subjectName | Chapter: $chapterName \vert{} Topic:$topicName
-                Admin Request: ${adminPrompt.ifBlank { "Interactive 3D anatomical/molecular structure with 360° touch drag rotation, pinch/button zoom, and labeled NCERT parts" }}
-                
-                Return ONLY a valid JSON object with these exact keys:
-                {
-                  "title": "Short English + Hindi title",
-                  "descriptionHindi": "Detailed 3-4 line explanation in 100% pure Hindi Medium",
-                  "ncertRef": "NCERT Class & Chapter reference in Hindi",
-                  "hotspotLabelsHindi": ["Label 1 in Hindi", "Label 2 in Hindi", "Label 3 in Hindi", "Label 4 in Hindi"],
-                  "interactiveHtmlCode": "Complete standalone <!DOCTYPE html> document with dark background (#070B14), smooth pointer/touch 360-degree 3D rotation, zoom buttons (+/-), auto-rotate toggle, and clearly rendered 3D geometry + labels using HTML5 Canvas 3D projection (zero external CDN dependency so it works 100% offline)."
-                }
-            """.trimIndent()
-
-            val response = withTimeout(75_000L) {
-                generalModel.generateContent(prompt)
+        val prompt = """
+            Build a self-contained single-file interactive HTML5 Canvas / SVG 3D-projection educational diagram for NEET UG 2027 in Hindi Medium.
+            Subject: $subjectName
+            Chapter: $chapterName
+            Topic: $topicName
+            Extra Instructions: $adminPrompt
+            
+            Return ONLY valid JSON (no markdown commentary outside JSON) with this exact schema:
+            {
+              "title": "Hindi + English title",
+              "descriptionHindi": "2-3 sentence NCERT explanation in Hindi",
+              "ncertRef": "NCERT Class/Page reference",
+              "hotspotLabelsHindi": ["Label 1", "Label 2", "Label 3", "Label 4"],
+              "interactiveHtmlCode": "<!DOCTYPE html><html>...full working touch-drag rotate + zoom + clickable hotspots dark-navy (#070B14) self-contained HTML without external CDN dependencies...</html>"
             }
-            val raw = response.text?.trim().orEmpty()
-            val cleanJson = raw
-                .removePrefix("```json")
-                .removePrefix("```")
-                .removeSuffix("```")
-                .trim()
-            val obj = JSONObject(cleanJson)
-            val labelsArr = obj.optJSONArray("hotspotLabelsHindi")
-            val labels = if (labelsArr != null) {
-                (0 until labelsArr.length()).map { labelsArr.optString(it) }.filter { it.isNotBlank() }
-            } else {
-                listOf("मुख्य संरचना", "NCERT प्रमुख भाग", "क्रियात्मक इकाई")
+        """.trimIndent()
+        return callUnifiedAi(buildMultimodalParts(prompt)).mapCatching { raw ->
+            val obj = extractJsonObjectFromAiText(raw)
+                ?: throw IllegalStateException("3D AI response JSON parse failed")
+            val html = obj.optString("interactiveHtmlCode").trim()
+            require(html.contains("<html", ignoreCase = true) || html.contains("<canvas", ignoreCase = true) || html.contains("<svg", ignoreCase = true)) {
+                "Generated 3D HTML was incomplete"
             }
+            val hotspotsArr = obj.optJSONArray("hotspotLabelsHindi")
+            val hotspots = if (hotspotsArr != null) {
+                (0 until hotspotsArr.length()).mapNotNull { hotspotsArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            } else listOf("मुख्य संरचना", "NCERT बिंदु", "क्रियाविधि")
 
-            Result.success(
-                GeneratedThreeDAsset(
-                    title = obj.optString("title", "$topicName — Interactive 3D"),
-                    descriptionHindi = obj.optString(
-                        "descriptionHindi",
-                        "$topicName की त्रिविमीय (3D) संरचना जिसे आप 360° घुमाकर और ज़ूम करके प्रत्येक NCERT भाग को स्पष्ट रूप से समझ सकते हैं।"
-                    ),
-                    ncertRef = obj.optString("ncertRef", "NCERT $subjectName • $chapterName"),
-                    interactiveHtmlCode = obj.optString("interactiveHtmlCode", ""),
-                    hotspotLabelsHindi = labels
-                )
+            GeneratedThreeDAsset(
+                title = obj.optString("title").ifBlank { "$topicName — 3D Model" },
+                descriptionHindi = obj.optString("descriptionHindi").ifBlank { "$topicName का इंटरैक्टिव 3D NCERT मॉडल।" },
+                ncertRef = obj.optString("ncertRef").ifBlank { "NCERT $subjectName • $chapterName" },
+                interactiveHtmlCode = html,
+                hotspotLabelsHindi = hotspots.ifEmpty { listOf("मुख्य भाग", "सक्रिय स्थल") }
             )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "3D AI generation failed", e)
-            Result.failure(e)
         }
     }
 
@@ -358,81 +479,40 @@ class DinuAiRepository {
         attachmentBytes: ByteArray? = null,
         attachmentMimeType: String? = null
     ): Result<List<NeetQuestion>> {
-        return try {
-            val isTextAttachment = attachmentBytes != null &&
-                attachmentMimeType?.startsWith("text/", ignoreCase = true) == true
-            val extractedDocText = if (isTextAttachment && attachmentBytes != null) {
-                "\n\nUploaded Document Content:\n" + attachmentBytes.decodeToString().take(45_000)
-            } else {
-                ""
-            }
-            val safeInlineBytes = if (!isTextAttachment && attachmentBytes != null && attachmentBytes.size <= MAX_INLINE_BYTES) {
-                attachmentBytes
-            } else {
-                null
-            }
+        val safeCount = count.coerceIn(1, 30)
+        val prompt = """
+            Generate exactly $safeCount authentic NEET UG 2027 multiple-choice questions in pure Hindi Medium based on the prompt and any attached image/PDF/notes.
+            Source / Topic Request: $sourcePrompt
+            
+            Return ONLY a valid JSON array of objects (no extra prose) matching:
+            [
+              {
+                "subject": "PHYSICS | CHEMISTRY | BOTANY | ZOOLOGY",
+                "chapter": "Chapter name",
+                "stem": "Detailed NEET question stem in Hindi",
+                "options": ["Option A", "Option B", "Option C", "Option D"],
+                "correctIndex": 0,
+                "ncertRef": "NCERT Class & Page/Line ref",
+                "explanation": "Clear Hindi step-by-step explanation",
+                "shortcutTrick": "Fast exam memory trick or formula",
+                "isTrapQuestion": true,
+                "trapHint": "Why students make mistake here",
+                "basis": "NCERT_LINE | CONCEPT | ASSERTION_REASON | STATEMENT_1_2 | NUMERICAL_TRAP"
+              }
+            ]
+        """.trimIndent()
 
-            val fullPrompt = """
-                Analyze all provided text/URL/image/PDF/video material and generate $count ULTRA-ADVANCED NEET UG 2027-pattern MCQs.
-                STRICT RULES:
-                1. Write EVERY question stem, all 4 options, ncertRef, explanation, and shortcutTrick in 100% PURE, grammatically accurate HINDI MEDIUM (Devanagari script) with zero spelling errors.
-                2. Keep the "chapter" field as the official English chapter name (e.g., Rotational Motion, Chemical Bonding, Molecular Basis of Inheritance).
-                3. Enforce Ultra-Advanced NEET 2027 difficulty: mix Statement I & II (कथन I एवं कथन II), Assertion-Reason (अभिकथन-कारण), Match the Following (सुमेलित कीजिए), multi-concept numericals with unit/sign/boundary traps, and NCERT exception traps. Never generate trivial 1-line basic questions.
-                Source / Topic Instructions: $sourcePrompt$extractedDocText
-            """.trimIndent()
+        val parts = buildMultimodalParts(prompt, attachedImage, attachmentBytes, attachmentMimeType)
+        val firstAttempt = callUnifiedAi(parts).getOrElse { return Result.failure(it) }
+        val parsed = parseMcqsFromJsonText(firstAttempt)
+        if (parsed.isNotEmpty()) return Result.success(parsed)
 
-            val response = withTimeout(75_000L) {
-                structuredQuizModel.generateContent(
-                    content {
-                        text(fullPrompt)
-                        if (attachedImage != null) {
-                            image(attachedImage)
-                        }
-                        if (safeInlineBytes != null && !attachmentMimeType.isNullOrBlank()) {
-                            inlineData(safeInlineBytes, attachmentMimeType)
-                        }
-                    }
-                )
-            }
-            val jsonStr = response.text ?: throw IllegalStateException("Empty JSON response from Gemini.")
-            val root = JSONObject(jsonStr)
-            val arr = root.getJSONArray("questions")
-            val parsed = (0 until arr.length()).map { idx ->
-                val obj = arr.getJSONObject(idx)
-                val subj = NeetSubject.entries.firstOrNull {
-                    it.name == obj.optString("subject", "BOTANY")
-                } ?: NeetSubject.BOTANY
-                val basis = QuestionBasis.entries.firstOrNull {
-                    it.name == obj.optString("basis", "CONCEPT")
-                } ?: QuestionBasis.CONCEPT
-                val optsArr = obj.getJSONArray("options")
-                val opts = (0 until optsArr.length()).map { optsArr.getString(it) }
-                    .let { if (it.size >= 4) it.take(4) else listOf("विकल्प A", "विकल्प B", "विकल्प C", "विकल्प D") }
-                val stemText = obj.optString("stem", "NEET 2027 प्रश्न")
-                NeetQuestion(
-                    id = "ai_${UUID.randomUUID().toString().take(8)}",
-                    subject = subj,
-                    chapter = obj.optString("chapter", "AI Custom Paper"),
-                    level = MasteryLevel.RANK_BOOSTER,
-                    stem = stemText,
-                    options = opts,
-                    correctIndex = obj.optInt("correctIndex", 0).coerceIn(0, 3),
-                    ncertRef = obj.optString("ncertRef", "NCERT उच्च-स्तरीय संदर्भ"),
-                    explanation = obj.optString("explanation", ""),
-                    shortcutTrick = obj.optString("shortcutTrick", ""),
-                    isTrapQuestion = basis == QuestionBasis.NUMERICAL_TRAP || basis == QuestionBasis.ASSERTION_REASON,
-                    basis = basis,
-                    hindiStem = stemText
-                )
-            }
-            if (parsed.isEmpty()) Result.failure(IllegalStateException("No questions generated."))
-            else Result.success(parsed)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Structured MCQ generation failed", e)
-            Result.failure(e)
-        }
+        // One automatic JSON repair attempt if model wrapped prose around output
+        val repairPrompt = "Convert the following MCQs strictly into a valid JSON array with keys stem, options (4 strings), correctIndex (0..3), ncertRef, explanation, shortcutTrick, subject, chapter:\n\n${firstAttempt.take(12_000)}"
+        val repaired = callUnifiedAi(buildMultimodalParts(repairPrompt)).getOrElse { return Result.failure(it) }
+        val reparsed = parseMcqsFromJsonText(repaired)
+        return if (reparsed.isNotEmpty()) Result.success(reparsed)
+        else Result.failure(IllegalStateException("AI से प्राप्त प्रश्न JSON फॉर्मेट में नहीं थे। कृपया पुनः प्रयास करें।"))
     }
 
     suspend fun generateStudioMcqs(
@@ -441,101 +521,58 @@ class DinuAiRepository {
         attachmentBytes: ByteArray? = null,
         attachmentMimeType: String? = null
     ): Result<List<NeetQuestion>> {
-        val totalRequested = request.questionCount.coerceIn(1, 180)
-        val batchSize = 20
-        val collected = mutableListOf<NeetQuestion>()
-        val targetLevel = request.difficultyTier.masteryLevel
+        val safeCount = request.questionCount.coerceIn(1, 45)
+        val subjLabel = request.subject?.label ?: "Full NEET Mix (Physics, Chemistry, Botany, Zoology)"
+        val prompt = """
+            Create a high-yield NEET UG 2027 mock quiz of $safeCount questions in pure Hindi Medium.
+            Title: ${request.title}
+            Subject: $subjLabel
+            Chapter: ${request.chapter}
+            Difficulty: ${request.difficultyTier.label}
+            Question Basis: ${request.basis.label}
+            ${if (request.specialFocus.isNotBlank()) "Special Focus: ${request.specialFocus}" else ""}
+            ${if (request.youtubeUrl.isNotBlank()) "Reference Lecture Topic URL: ${request.youtubeUrl}" else ""}
+            ${if (request.sourceExtractText.isNotBlank()) "Source Notes:\n${request.sourceExtractText.take(15_000)}" else ""}
+            
+            Return ONLY a valid JSON array where each element has:
+            subject, chapter, stem, options (exact 4 items), correctIndex (0..3), ncertRef, explanation, shortcutTrick, isTrapQuestion (boolean), trapHint, basis.
+        """.trimIndent()
 
-        val subjectInstruction = request.subject?.label ?: "All Subjects (Physics, Chemistry, Botany, Zoology balanced)"
-        val chapterInstruction = if (request.chapter == "All 102 Chapters" || request.chapter.isBlank()) {
-            "Official NEET 2027 NCERT Syllabus Chapters (output chapter field in English)"
-        } else {
-            request.chapter
-        }
-        val basisInstruction = if (request.basis == QuestionBasis.ALL) {
-            "All Patterns Mix: include Statement I & II (कथन I एवं कथन II), Assertion-Reason (अभिकथन-कारण), Multi-Statement, Match the Following (सुमेलित कीजिए), NCERT Line-by-Line, and Numerical & Trap questions"
-        } else {
-            request.basis.label
-        }
-
-        val ytContext = if (request.youtubeUrl.isNotBlank()) {
-            "\nYouTube Lecture URL Reference: ${request.youtubeUrl}"
-        } else ""
-
-        val focusContext = if (request.specialFocus.isNotBlank()) {
-            "\nSpecial Topic / NCERT Page / Trap Instructions: ${request.specialFocus}"
-        } else ""
-
-        return try {
-            var remaining = totalRequested
-            var batchIndex = 1
-            while (remaining > 0) {
-                val askCount = minOf(remaining, batchSize)
-                val avoidance = if (collected.isNotEmpty()) {
-                    "\nDo NOT repeat these already generated stems:\n" + collected.takeLast(12).joinToString("\n") { "- ${it.stem.take(90)}" }
-                } else ""
-
-                val studioPrompt = """
-                    Quiz Title: ${request.title.ifBlank { "NEET 2027 AIR-1 Ranker" }}
-                    Batch #$batchIndex: Generate EXACTLY $askCount unique NEET UG 2027 MCQs.
-                    Subject Scope: $subjectInstruction
-                    Chapter Scope (MUST keep "chapter" JSON field in English): $chapterInstruction
-                    Difficulty Tier: ${request.difficultyTier.label}
-                    Required Question Basis / Pattern: $basisInstruction$ytContext$focusContext$avoidance
-                    
-                    MANDATORY HINDI MEDIUM QUALITY RULES:
-                    1. Write EVERY "stem", all 4 "options", "ncertRef", "explanation", and "shortcutTrick" in 100% PURE, grammatically accurate HINDI MEDIUM (Devanagari script) with zero typos or lazy transliteration.
-                    2. Keep standard scientific notation, IUPAC/chemical formulas, SI units, and the English "chapter" field exact.
-                    3. Match Difficulty (${request.difficultyTier.label}) and Pattern ($basisInstruction) authentically with multi-concept depth and NCERT exception traps.
-                """.trimIndent()
-
-                val batchResult = generateStructuredMcqsFromTopicOrImage(
-                    sourcePrompt = studioPrompt,
-                    count = askCount,
-                    attachedImage = if (batchIndex == 1) attachedImage else null,
-                    attachmentBytes = if (batchIndex == 1) attachmentBytes else null,
-                    attachmentMimeType = if (batchIndex == 1) attachmentMimeType else null
-                )
-                val batchQs = batchResult.getOrElse { err ->
-                    if (collected.isNotEmpty()) break
-                    return Result.failure(err)
-                }.map { q ->
-                    q.copy(
-                        subject = request.subject ?: q.subject,
-                        chapter = if (request.chapter != "All 102 Chapters" && request.chapter.isNotBlank()) request.chapter else q.chapter,
-                        level = if (request.difficultyTier == StudioDifficultyTier.MIX) q.level else targetLevel,
-                        isTrapQuestion = request.difficultyTier == StudioDifficultyTier.ULTRA ||
-                            request.basis == QuestionBasis.NUMERICAL_TRAP ||
-                            request.basis == QuestionBasis.ASSERTION_REASON ||
-                            q.isTrapQuestion
-                    )
-                }
-                collected.addAll(batchQs)
-                remaining -= batchQs.size.coerceAtLeast(1)
-                batchIndex++
-                if (batchIndex > 10) break
-            }
-            if (collected.isEmpty()) Result.failure(IllegalStateException("AI Quiz Studio could not generate questions."))
-            else Result.success(collected.take(totalRequested))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Studio MCQ batch generation failed", e)
-            Result.failure(e)
-        }
+        val parts = buildMultimodalParts(prompt, attachedImage, attachmentBytes, attachmentMimeType)
+        val raw = callUnifiedAi(parts).getOrElse { return Result.failure(it) }
+        val defaultSubj = request.subject ?: NeetSubject.BOTANY
+        val parsed = parseMcqsFromJsonText(
+            rawText = raw,
+            defaultSubject = defaultSubj,
+            defaultChapter = request.chapter,
+            defaultLevel = request.difficultyTier.masteryLevel,
+            defaultBasis = request.basis
+        )
+        return if (parsed.isNotEmpty()) Result.success(parsed)
+        else Result.failure(IllegalStateException("AI Studio MCQ पार्सिंग विफल रही। कृपया पुनः Generate करें।"))
     }
 
     suspend fun regenerateSingleQuestion(
         request: StudioGenerationRequest,
         existingStem: String
     ): Result<NeetQuestion> {
-        val singleReq = request.copy(
-            questionCount = 1,
-            specialFocus = (request.specialFocus + "\nGenerate 1 completely fresh replacement question DIFFERENT from: ${existingStem.take(120)}").trim()
+        val subjLabel = request.subject?.label ?: "NEET Mix"
+        val prompt = """
+            Generate 1 brand-new replacement NEET UG 2027 MCQ in pure Hindi Medium.
+            Subject: $subjLabel | Chapter: ${request.chapter} | Difficulty: ${request.difficultyTier.label} | Basis: ${request.basis.label}
+            Must be DIFFERENT from this existing question: "$existingStem"
+            Return ONLY a 1-element JSON array with keys: subject, chapter, stem, options (4 strings), correctIndex, ncertRef, explanation, shortcutTrick, isTrapQuestion, trapHint, basis.
+        """.trimIndent()
+        val raw = callUnifiedAi(buildMultimodalParts(prompt)).getOrElse { return Result.failure(it) }
+        val parsed = parseMcqsFromJsonText(
+            rawText = raw,
+            defaultSubject = request.subject ?: NeetSubject.BOTANY,
+            defaultChapter = request.chapter,
+            defaultLevel = request.difficultyTier.masteryLevel,
+            defaultBasis = request.basis
         )
-        return generateStudioMcqs(singleReq).map { list ->
-            list.first()
-        }
+        return if (parsed.isNotEmpty()) Result.success(parsed.first())
+        else Result.failure(IllegalStateException("नया प्रश्न जनरेट नहीं हो पाया।"))
     }
 
     suspend fun generateModuleHindiContent(
@@ -549,112 +586,22 @@ class DinuAiRepository {
         attachmentBytes: ByteArray? = null,
         attachmentMimeType: String? = null
     ): Result<String> {
-        return try {
-            val modeInstruction = when (mode) {
-                "SHORT_NOTES_1PAGE" -> """
-                    कार्य: अध्याय '$chapter' (${subject.label}) के लिए '1-Page Short Notes (एक-पृष्ठ त्वरित पुनरावृत्ति पत्रक)' तैयार करें।
-                    - सभी मुख्य सूत्र (Formulas), मानक मान (Standard Values), क्रम (Trends), और उच्च-उपज बिंदु (High-Yield Bullet Points) संक्षिप्त एवं सटीक रूप में लिखें।
-                    - 100% शुद्ध, व्याकरणिक रूप से त्रुटिरहित हिंदी माध्यम का प्रयोग करें (अध्याय और वैज्ञानिक/तकनीकी शब्दों के नाम कोष्ठक में English में रख सकते हैं)।
-                """.trimIndent()
-                "EXCEPTIONS_TRAPS" -> """
-                    कार्य: अध्याय '$chapter' (${subject.label}) से सभी 'Special Exceptions & NTA Traps (विशेष अपवाद एवं NTA के संभावित जाल)' निकालें।
-                    - वे सभी NCERT पंक्तियाँ जहाँ छात्र अक्सर 'सत्य/असत्य', 'केवल/सभी', 'बढ़ता/घटता क्रम' या अपवादात्मक उदाहरणों में गलती करते हैं, उन्हें क्रमबद्ध करें।
-                    - प्रत्येक अपवाद के साथ कारण और '⚡ Topper Memory Trick' स्पष्ट हिंदी में दें।
-                """.trimIndent()
-                else -> """
-                    कार्य: अध्याय '$chapter' (${subject.label}) के लिए 'Detailed Hindi Notes (विस्तृत NCERT लाइन-बाय-लाइन हिंदी नोट्स)' तैयार करें।
-                    - संपूर्ण अवधारणाओं, परिभाषाओं, अभिक्रियाओं/सूत्रों, NCERT सारांश बिंदुओं और महत्वपूर्ण उदाहरणों को 100% शुद्ध, स्पष्ट हिंदी माध्यम में विस्तार से समझाएँ।
-                    - जहाँ आवश्यक हो, सटीक NCERT कक्षा 11/12 संदर्भ (पृष्ठ/अनुभाग) का उल्लेख करें।
-                """.trimIndent()
-            }
-
-            val promptText = buildString {
-                appendLine(modeInstruction)
-                if (customTopic.isNotBlank()) {
-                    appendLine("विशेष उप-विषय / फोकस (Custom Topic Focus): $customTopic")
-                }
-                if (deepNcertExpansion) {
-                    appendLine("Deep NCERT Expansion: सक्रिय (NCERT की छिपी हुई पंक्तियों, आरेख लेबलों और तालिकाओं का गहराई से समावेश करें)।")
-                }
-                if (sourceText.isNotBlank()) {
-                    appendLine("\nअपलोड किए गए मॉड्यूल / दस्तावेज़ का संदर्भ पाठ:\n${sourceText.take(6000)}")
-                }
-            }
-
-            val inputContent = content {
-                if (attachedImage != null) {
-                    image(attachedImage)
-                }
-                if (attachmentBytes != null && !attachmentMimeType.isNullOrBlank()) {
-                    inlineData(attachmentBytes, attachmentMimeType)
-                }
-                text(promptText)
-            }
-
-            val response = generalModel.generateContent(inputContent)
-            val out = response.text?.trim().orEmpty()
-            if (out.isNotBlank()) {
-                Result.success(out)
-            } else {
-                Result.failure(IllegalStateException("Empty AI response"))
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "generateModuleHindiContent fallback: ${e.message}", e)
-            val fallback = buildFallbackHindiModuleNotes(mode, subject, chapter, customTopic)
-            Result.success(fallback)
+        val depthNote = if (deepNcertExpansion) {
+            "Include Deep NCERT Line-by-Line expansion, common NTA traps, solved formula box, and assertion-reason points."
+        } else {
+            "Keep it crisp, bulleted, and rapid-revision friendly."
         }
-    }
-
-    private fun buildFallbackHindiModuleNotes(
-        mode: String,
-        subject: NeetSubject,
-        chapter: String,
-        customTopic: String
-    ): String {
-        val topicLine = if (customTopic.isNotBlank()) " • विशेष फोकस: $customTopic" else ""
-        return when (mode) {
-            "SHORT_NOTES_1PAGE" -> """
-                ⚡ 1-Page Short Notes: $chapter (${subject.label})$topicLine
-                
-                1. मुख्य NCERT सूत्र एवं मानक संबंध:
-                • प्रत्येक भौतिक/रासायनिक राशि की SI इकाई एवं विमीय सूत्र (Dimensional Formula) की जाँच पहले चरण में करें।
-                • ग्राफ का ढाल (Slope = dy/dx) तथा क्षेत्रफल (Area = ∫y dx) सीधे NTA के संख्यात्मक प्रश्नों को 15 सेकंड में हल करते हैं।
-                
-                2. उच्च-उपज (High-Yield) NCERT बिंदु:
-                • NCERT तालिकाओं में दिए गए उदाहरणों और वैज्ञानिक नामों को यथावत् याद रखें।
-                • सीमांत स्थितियाँ (Limiting Cases: r → 0, r → ∞, T = 298 K) परीक्षा में सर्वाधिक पूछी जाती हैं।
-                
-                3. अंतिम 5-मिनट पुनरावृत्ति मंत्र:
-                • प्रश्न में 'सत्य नहीं है' (Incorrect) या 'अपवाद' (Exception) शब्द को तुरंत रेखांकित करें।
-            """.trimIndent()
-            "EXCEPTIONS_TRAPS" -> """
-                🚨 Special Exceptions & NTA Traps: $chapter (${subject.label})$topicLine
-                
-                1. NTA का क्लासिक शब्द-जाल (Word Trap):
-                • 'केवल (Only)', 'सदैव (Always)', और 'कभी नहीं (Never)' वाले कथन NCERT में 85% मामलों में असत्य होते हैं — जब तक कि वह कोई सार्वत्रिक नियम न हो।
-                
-                2. प्रमुख NCERT अपवाद (Must-Know Exceptions):
-                • सामान्य प्रवृत्ति (General Trend) के विपरीत व्यवहार करने वाले तत्वों/उदाहरणों को अलग से चिह्नित करें।
-                • अभिकथन-कारण (Assertion-Reason) में यदि दोनों कथन सत्य हों, तो 'क्योंकि (Because)' लगाकर जाँचें कि कारण वास्तव में अभिकथन की व्याख्या करता है या नहीं।
-                
-                3. ⚡ Topper Shortcut Trick:
-                • विकल्पों को हटाने (Elimination Method) के लिए NCERT के मूल उदाहरणों का मिलान सबसे पहले करें।
-            """.trimIndent()
-            else -> """
-                📘 Detailed Hindi Notes: $chapter (${subject.label})$topicLine
-                
-                1. NCERT अवधारणा एवं मूल सिद्धांत:
-                • यह अध्याय NEET 2027 के लिए अत्यंत महत्वपूर्ण है। NCERT की प्रत्येक पंक्ति और सारांश (Summary) से सीधे बहु-कथनीय प्रश्न पूछे जाते हैं।
-                
-                2. विस्तृत व्याख्या एवं महत्वपूर्ण बिंदु:
-                • मूल नियम और उनकी प्रयोज्यता की शर्तें (Conditions of Validity) स्पष्ट रूप से समझें।
-                • NCERT पाठ्यपुस्तक के हल किए गए उदाहरण (Solved Examples) और आरेखों के नीचे लिखे शीर्षक (Figure Captions) अवश्य पढ़ें।
-                
-                3. परीक्षा-उन्मुख सारांश (NCERT Reference):
-                • अध्याय के अंत में दिए गए 'Points to Ponder' एवं 'Summary' के प्रत्येक बिंदु को अपनी Mistake Notebook के साथ मिलाकर दोहराएँ।
-            """.trimIndent()
-        }
+        val prompt = """
+            You are DINU AI Mentor for NEET UG 2027.
+            Task Mode: $mode
+            Subject: ${subject.label} | Chapter: $chapter | Topic: $customTopic
+            $depthNote
+            Source Text / Extract:
+            ${sourceText.take(18_000)}
+            
+            Write 100% clear Hindi Medium output with clean section headers, emojis/markers for readability, and scientific English keywords where helpful.
+        """.trimIndent()
+        val parts = buildMultimodalParts(prompt, attachedImage, attachmentBytes, attachmentMimeType)
+        return callUnifiedAi(parts)
     }
 }

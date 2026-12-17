@@ -97,6 +97,7 @@ import com.example.data.model.NeetSubject
 import com.example.data.seed.NeetQuestionBank
 import com.example.ui.components.UniversalVaultButton
 import com.example.ui.theme.CobaltAccent
+import com.example.ui.theme.CyanSpark
 import com.example.ui.theme.DinuCrimson
 import com.example.ui.theme.EmeraldRank
 import com.example.ui.theme.GoldShield

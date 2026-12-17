@@ -89,7 +89,8 @@ fun StudyVaultScreen(
     onUpdateLink: (link: StudyVaultLinkEntity, newTitle: String, newUrl: String) -> Unit,
     onDeleteLink: (linkId: String) -> Unit,
     onSaveLinkToPersonalVault: (link: StudyVaultLinkEntity, folderName: String) -> Unit,
-    onShowToast: (String) -> Unit
+    onShowToast: (String) -> Unit,
+    isEmbedded: Boolean = false
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -169,7 +170,7 @@ fun StudyVaultScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Top Breadcrumb / Back Navigation Bar
@@ -194,15 +195,17 @@ fun StudyVaultScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            OutlinedButton(
-                                onClick = onNavigateHome,
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.height(34.dp).testTag("study_vault_back_home")
-                            ) {
-                                Icon(Icons.Filled.Home, contentDescription = "Home", modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("← Home", style = MaterialTheme.typography.labelMedium)
+                            if (!isEmbedded) {
+                                OutlinedButton(
+                                    onClick = onNavigateHome,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(34.dp).testTag("study_vault_back_home")
+                                ) {
+                                    Icon(Icons.Filled.Home, contentDescription = "Home", modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("← Home", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                             if (selectedFolderId != null) {
                                 OutlinedButton(

@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Groups
@@ -51,9 +52,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,21 +67,28 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.analytics.PracticeAnalyticsEngine
+import com.example.data.local.PracticeAttemptEntity
 import com.example.data.model.DuelMatch
+import com.example.data.model.NeetQuestion
 import com.example.data.model.ShieldTier
 import com.example.data.model.Squad
 import com.example.data.model.UserProfile
+import com.example.data.seed.NeetQuestionBank
 import com.example.ui.components.shieldColor
+import com.example.ui.theme.CyanSpark
 import com.example.ui.theme.DinuCrimson
 import com.example.ui.theme.EmeraldRank
 import com.example.ui.theme.GoldShield
 import com.example.ui.theme.VioletAi
 import com.example.ui.viewmodel.SoloLeaderboardRow
 import com.example.ui.viewmodel.SquadLeaderboardRow
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -94,7 +104,8 @@ fun ArenaScreen(
     onJoinSquad: (String) -> Unit,
     onCreateDuel: (String) -> Unit,
     onJoinDuel: (DuelMatch) -> Unit,
-    onStartSundayMegaCbt: () -> Unit
+    onStartSundayMegaCbt: () -> Unit,
+    onCompleteSpeedBuzzerDuel: (String, List<PracticeAttemptEntity>, Int) -> Unit = { _, _, _ -> }
 ) {
     val tier = ShieldTier.fromString(profile?.shieldTier)
     val tColor = shieldColor(tier)
@@ -125,6 +136,8 @@ fun ArenaScreen(
     var squadInput by remember { mutableStateOf("") }
     var duelTopic by remember { mutableStateOf("Full NEET Mix") }
     var showCreateDuelDialog by remember { mutableStateOf(false) }
+    var showSpeedBuzzerDialog by remember { mutableStateOf(false) }
+    var buzzerQuestions by remember { mutableStateOf<List<NeetQuestion>>(emptyList()) }
 
     val activeStart = if (timeFilter == 0) weekStart else (customStartDateMillis + startHour * 3600_000L + startMinute * 60_000L)
     val activeEnd = if (timeFilter == 0) nowMillis else (customEndDateMillis + endHour * 3600_000L + endMinute * 60_000L + 59_000L)
@@ -389,6 +402,52 @@ fun ArenaScreen(
                     Text("Sunday CBT")
                 }
             }
+            Spacer(Modifier.height(10.dp))
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = CyanSpark.copy(alpha = 0.12f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.2.dp, CyanSpark.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable {
+                        buzzerQuestions = NeetQuestionBank.questions.shuffled().take(5)
+                        showSpeedBuzzerDialog = true
+                    }
+                    .testTag("speed_buzzer_duel_card")
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            "⚡ 2-Player Live Speed Buzzer Duel",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = CyanSpark
+                        )
+                        Text(
+                            "5 Rapid-Fire MCQs • Beat the millisecond clock for +3/+2/+1 Speed Bonus",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            buzzerQuestions = NeetQuestionBank.questions.shuffled().take(5)
+                            showSpeedBuzzerDialog = true
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanSpark, contentColor = Color.Black),
+                        modifier = Modifier.height(40.dp).testTag("launch_speed_buzzer_btn")
+                    ) {
+                        Icon(Icons.Filled.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Buzzer", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
 
         if (myDuels.isNotEmpty()) {
@@ -538,6 +597,179 @@ fun ArenaScreen(
             }
         )
     }
+
+    if (showSpeedBuzzerDialog && buzzerQuestions.isNotEmpty()) {
+        SpeedBuzzerDuelDialog(
+            questions = buzzerQuestions,
+            onFinish = { attempts, bonusPts ->
+                onCompleteSpeedBuzzerDuel("Speed Buzzer 5-Q Duel", attempts, bonusPts)
+                showSpeedBuzzerDialog = false
+            },
+            onDismiss = { showSpeedBuzzerDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun SpeedBuzzerDuelDialog(
+    questions: List<NeetQuestion>,
+    onFinish: (List<PracticeAttemptEntity>, Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var qIndex by remember { mutableIntStateOf(0) }
+    var elapsedMs by remember { mutableLongStateOf(0L) }
+    var playerScore by remember { mutableIntStateOf(0) }
+    var rivalScore by remember { mutableIntStateOf(0) }
+    var speedBonus by remember { mutableIntStateOf(0) }
+    var lastStatus by remember { mutableStateOf("Hit the right answer faster than your rival!") }
+    var isFinished by remember { mutableStateOf(false) }
+    val sessionId = remember { "buzzer_${System.currentTimeMillis()}" }
+    val attempts = remember { mutableStateListOf<PracticeAttemptEntity>() }
+
+    LaunchedEffect(qIndex, isFinished) {
+        if (!isFinished) {
+            elapsedMs = 0L
+            while (elapsedMs < 15_000L && !isFinished) {
+                delay(100L)
+                elapsedMs += 100L
+            }
+            if (!isFinished && elapsedMs >= 15_000L) {
+                rivalScore += 4
+                lastStatus = "⏱ Time up on Q.${qIndex + 1}! Rival scored +4."
+                if (qIndex < questions.lastIndex) {
+                    qIndex++
+                } else {
+                    isFinished = true
+                }
+            }
+        }
+    }
+
+    val currentQ = questions[qIndex.coerceIn(0, questions.lastIndex)]
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("⚡ Speed Buzzer (${qIndex + 1}/${questions.size})", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "${"%.1f".format((15_000L - elapsedMs).coerceAtLeast(0L) / 1000f)}s",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = if (elapsedMs > 10_000L) DinuCrimson else CyanSpark
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("You: $playerScore pts (+$speedBonus⚡)", color = EmeraldRank, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold))
+                    Text("Rival Bot: $rivalScore pts", color = GoldShield, style = MaterialTheme.typography.labelMedium)
+                }
+                LinearProgressIndicator(
+                    progress = { ((15_000L - elapsedMs).coerceAtLeast(0L) / 15_000f) },
+                    color = CyanSpark,
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+                )
+                Text(lastStatus, style = MaterialTheme.typography.labelSmall, color = GoldShield)
+
+                if (!isFinished) {
+                    Text(
+                        currentQ.hindiStem.ifBlank { currentQ.stem },
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    currentQ.options.forEachIndexed { optIdx, optText ->
+                        val letter = listOf("A", "B", "C", "D").getOrElse(optIdx) { "?" }
+                        OutlinedButton(
+                            onClick = {
+                                val secSpent = (elapsedMs / 1000L).toInt().coerceAtLeast(1)
+                                val isOk = optIdx == currentQ.correctIndex
+                                val bonus = when {
+                                    !isOk -> 0
+                                    elapsedMs <= 4_000L -> 3
+                                    elapsedMs <= 8_000L -> 2
+                                    else -> 1
+                                }
+                                if (isOk) {
+                                    playerScore += 4 + bonus
+                                    speedBonus += bonus
+                                    lastStatus = "⚡ Buzzer Hit (${"%.1f".format(elapsedMs / 1000f)}s)! +4 & +$bonus Speed Bonus"
+                                } else {
+                                    playerScore -= 1
+                                    rivalScore += 4
+                                    lastStatus = "❌ Wrong (-1). Rival buzzed +4!"
+                                }
+                                if (elapsedMs > 6500L && isOk) rivalScore += 4
+
+                                val nowMs = System.currentTimeMillis()
+                                attempts.add(
+                                    PracticeAttemptEntity(
+                                        id = "${sessionId}_${qIndex}_${UUID.randomUUID().toString().take(4)}",
+                                        sessionId = sessionId,
+                                        questionId = currentQ.id,
+                                        subject = currentQ.subject.label,
+                                        chapter = currentQ.chapter,
+                                        topic = currentQ.chapter,
+                                        difficulty = currentQ.level.name,
+                                        basis = currentQ.basis.name,
+                                        isCorrect = isOk,
+                                        isTrapQuestion = currentQ.isTrapQuestion,
+                                        timeSpentSec = secSpent,
+                                        optionSwitchCount = 0,
+                                        isTukka = false,
+                                        sourceType = "SPEED_BUZZER_DUEL",
+                                        timestampMillis = nowMs,
+                                        dayKey = PracticeAnalyticsEngine.dayKeyFor(nowMs)
+                                    )
+                                )
+                                if (qIndex < questions.lastIndex) {
+                                    qIndex++
+                                } else {
+                                    isFinished = true
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("$letter. $optText", modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                } else {
+                    Surface(
+                        color = (if (playerScore >= rivalScore) EmeraldRank else DinuCrimson).copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                if (playerScore >= rivalScore) "🏆 Victory! You Out-Buzzed Rival!" else "🥈 Close Race! Save & Rematch",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (playerScore >= rivalScore) EmeraldRank else GoldShield
+                            )
+                            Text(
+                                "Final Score: $playerScore pts (Speed Bonus +$speedBonus) vs Rival $rivalScore pts",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (isFinished) {
+                Button(onClick = { onFinish(attempts.toList(), speedBonus) }) {
+                    Text("Save Duel to Analytics")
+                }
+            } else {
+                TextButton(onClick = onDismiss) { Text("Forfeit") }
+            }
+        }
+    )
 }
 
 @Composable

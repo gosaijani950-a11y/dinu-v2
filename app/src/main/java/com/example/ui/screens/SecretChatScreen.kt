@@ -103,6 +103,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.data.model.CommunityMessage
 import com.example.data.model.CommunitySettings
+import com.example.data.model.MessageDeliveryStatus
+import com.example.data.model.SecretChatInboxThread
 import com.example.data.model.SecretMessage
 import com.example.data.model.SecretRoom
 import com.example.data.model.ShieldTier
@@ -116,6 +118,9 @@ import com.example.ui.theme.GoldShield
 import com.example.ui.theme.VioletAi
 import kotlinx.coroutines.delay
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.ceil
 
 @Composable
@@ -129,6 +134,7 @@ fun SecretChatScreen(
     communitySettings: CommunitySettings = CommunitySettings(),
     communityMessages: List<CommunityMessage>,
     mySecretRooms: List<SecretRoom>,
+    secretInboxThreads: List<SecretChatInboxThread> = emptyList(),
     pomodoroPods: List<SecretRoom>,
     privateVaultRefs: Set<String> = emptySet(),
     onSaveToPrivateVault: (String, String, String, String, String, String) -> Unit = { _, _, _, _, _, _ -> },
@@ -141,6 +147,7 @@ fun SecretChatScreen(
         bytes: ByteArray?,
         personalSelfDestructSeconds: Long
     ) -> Unit = { text, _, _, _, _, _ -> onSendCommunityMessage(text) },
+    onRetryCommunityMessage: (CommunityMessage) -> Unit = {},
     onToggleCommunityLike: (CommunityMessage) -> Unit = {},
     onReportCommunityMessage: (CommunityMessage) -> Unit = {},
     onHideCommunityForMe: (String) -> Unit = {},
@@ -588,6 +595,20 @@ fun SecretChatScreen(
                                                 if (msgSecLeft > 0) {
                                                     Text("⏱ ${msgSecLeft}s", style = MaterialTheme.typography.labelSmall, color = DinuCrimson)
                                                 }
+                                                if (isMine && !msg.aiGenerated) {
+                                                    val st = MessageDeliveryStatus.fromString(msg.deliveryStatus)
+                                                    val stColor = when (st) {
+                                                        MessageDeliveryStatus.FAILED -> DinuCrimson
+                                                        MessageDeliveryStatus.SENDING -> GoldShield
+                                                        MessageDeliveryStatus.SEEN -> CyanSpark
+                                                        else -> EmeraldRank
+                                                    }
+                                                    Text(
+                                                        text = "${st.symbol} ${st.label}",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = stColor
+                                                    )
+                                                }
                                             }
                                             UniversalVaultButton(
                                                 isInVault = privateVaultRefs.contains("comm_${msg.id}"),
@@ -604,6 +625,21 @@ fun SecretChatScreen(
                                                 },
                                                 testTag = "vault_btn_comm_${msg.id}"
                                             )
+                                        }
+
+                                        if (isMine && msg.deliveryStatus.equals("FAILED", ignoreCase = true)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.End
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = { onRetryCommunityMessage(msg) },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                                    modifier = Modifier.height(32.dp)
+                                                ) {
+                                                    Text("⚠️ Tap to Retry", style = MaterialTheme.typography.labelSmall, color = DinuCrimson)
+                                                }
+                                            }
                                         }
 
                                         // WhatsApp-Style Quoted Reply Preview
@@ -1068,8 +1104,14 @@ fun SecretChatScreen(
                             }
                         }
                     } else {
+                        val threadsById = secretInboxThreads.associateBy { it.room.id }
                         items(chatRooms, key = { it.id }) { room ->
-                            RoomListCard(room, onClick = { onOpenSecretRoom(room) })
+                            val thread = threadsById[room.id]
+                            if (thread != null) {
+                                InboxThreadCard(thread = thread, onClick = { onOpenSecretRoom(room) })
+                            } else {
+                                RoomListCard(room, onClick = { onOpenSecretRoom(room) })
+                            }
                         }
                     }
                 }
@@ -1304,6 +1346,83 @@ fun SecretChatScreen(
                 }) { Text("Join Existing") }
             }
         )
+    }
+}
+
+@Composable
+private fun InboxThreadCard(thread: SecretChatInboxThread, onClick: () -> Unit) {
+    val room = thread.room
+    val fmt = remember { SimpleDateFormat("HH:mm", Locale.US) }
+    val timeLabel = remember(thread.lastMessageAtMillis) {
+        runCatching { fmt.format(Date(thread.lastMessageAtMillis)) }.getOrDefault("")
+    }
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                if (thread.unreadCount > 0) EmeraldRank.copy(alpha = 0.6f) else CyanSpark.copy(alpha = 0.4f),
+                RoundedCornerShape(16.dp)
+            )
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(11.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (thread.partnerOnline) EmeraldRank else Color.Gray.copy(alpha = 0.5f))
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = room.title,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = timeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = if (thread.partnerTyping) "✍️ Partner is typing..." else thread.lastMessagePreview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (thread.partnerTyping) GoldShield else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Code: ${room.roomCode} • ${if (thread.partnerOnline) "🟢 Online" else "Last seen $timeLabel"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (thread.partnerOnline) EmeraldRank else CyanSpark
+                )
+            }
+            if (thread.unreadCount > 0) {
+                Surface(color = EmeraldRank, shape = RoundedCornerShape(50)) {
+                    Text(
+                        text = "${thread.unreadCount}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = Color.Black,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1588,15 +1707,26 @@ fun SecretRoomDetailScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                val statusEnum = remember(msg.deliveryStatus, msg.seenByUids, msg.deliveredToUids) {
+                                    val derived = when {
+                                        msg.seenByUids.size > 1 -> MessageDeliveryStatus.SEEN.name
+                                        msg.deliveredToUids.size > 1 -> MessageDeliveryStatus.DELIVERED.name
+                                        else -> msg.deliveryStatus
+                                    }
+                                    MessageDeliveryStatus.maxStatus(msg.deliveryStatus, derived)
+                                }
                                 Text(
                                     text = "${msg.senderName} • ⏳ ${secsLeft}s",
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                     color = CyanSpark
                                 )
-                                Text(
-                                    text = if (msg.seenByUids.size > 1) "🔵✓✓" else "✓✓",
-                                    style = MaterialTheme.typography.labelSmall
-                                )
+                                if (isMine) {
+                                    Text(
+                                        text = statusEnum.symbol,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (statusEnum == MessageDeliveryStatus.SEEN) CyanSpark else EmeraldRank
+                                    )
+                                }
                             }
                             if (msg.replyPreview.isNotBlank()) {
                                 Surface(

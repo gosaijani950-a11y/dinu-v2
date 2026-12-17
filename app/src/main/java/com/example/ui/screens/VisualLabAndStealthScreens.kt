@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -9,6 +11,10 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -19,8 +25,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -44,6 +50,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
@@ -57,7 +64,6 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.ThreeDRotation
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Visibility
@@ -81,6 +87,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -103,6 +110,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.ThreeDModelItem
 import com.example.data.model.ThreeDSourceType
 import com.example.data.model.ThreeDTopicFolder
@@ -263,6 +272,12 @@ private fun buildPreset3DGeometry(
 fun VisualLab3DScreen(
     isAdmin: Boolean = false,
     privateVaultRefs: Set<String> = emptySet(),
+    persistedFolders: List<ThreeDTopicFolder> = emptyList(),
+    persistedModels: List<ThreeDModelItem> = emptyList(),
+    onSaveFolder: (ThreeDTopicFolder) -> Unit = {},
+    onDeleteFolder: (String) -> Unit = {},
+    onPublishModel: (ThreeDModelItem) -> Unit = {},
+    onDeleteModel: (String) -> Unit = {},
     onSave3DToPrivateVault: (ThreeDModelItem) -> Unit = {},
     onGenerateAi3DModel: (
         subject: String,
@@ -276,9 +291,9 @@ fun VisualLab3DScreen(
 ) {
     val context = LocalContext.current
 
-    // 3-Level Hierarchy Folders: Subject -> Chapter -> Topic
-    val folders = remember {
-        mutableStateListOf(
+    // 3-Level Hierarchy Folders: Subject -> Chapter -> Topic (Seeded + Room-Persisted Public Admin Models)
+    val defaultFolders = remember {
+        listOf(
             ThreeDTopicFolder("f_bio_repro_ovary", "Biology", "Human Reproduction", "Ovary & Follicular Development"),
             ThreeDTopicFolder("f_bio_mol_dna", "Biology", "Molecular Basis of Inheritance", "DNA Double Helix (B-DNA)"),
             ThreeDTopicFolder("f_bio_circ_heart", "Biology", "Body Fluids & Circulation", "Human Heart Chambers & SA Node"),
@@ -287,8 +302,8 @@ fun VisualLab3DScreen(
         )
     }
 
-    val models = remember {
-        mutableStateListOf(
+    val defaultModels = remember {
+        listOf(
             ThreeDModelItem(
                 id = "3d_ovary_1",
                 folderId = "f_bio_repro_ovary",
@@ -344,21 +359,54 @@ fun VisualLab3DScreen(
         )
     }
 
+    val folders = remember { mutableStateListOf<ThreeDTopicFolder>().apply { addAll(defaultFolders) } }
+    val models = remember { mutableStateListOf<ThreeDModelItem>().apply { addAll(defaultModels) } }
+
+    LaunchedEffect(persistedFolders) {
+        if (persistedFolders.isNotEmpty()) {
+            folders.clear()
+            folders.addAll(persistedFolders)
+        }
+    }
+    LaunchedEffect(persistedModels) {
+        if (persistedModels.isNotEmpty()) {
+            models.clear()
+            models.addAll(persistedModels)
+        }
+    }
+
     // Navigation & Search State
     var searchQuery by remember { mutableStateOf("") }
     var selectedSubject by remember { mutableStateOf<String?>(null) }
     var selectedChapter by remember { mutableStateOf<String?>(null) }
     var selectedTopicFolder by remember { mutableStateOf<ThreeDTopicFolder?>(null) }
-    var activeModel by remember { mutableStateOf<ThreeDModelItem?>(models.first()) }
+    var activeModel by remember { mutableStateOf<ThreeDModelItem?>(models.firstOrNull()) }
+    LaunchedEffect(models.toList()) {
+        if (activeModel == null && models.isNotEmpty()) {
+            activeModel = models.first()
+        }
+    }
 
     // 3D Manipulation & Customization State
     var rotX by remember { mutableFloatStateOf(0.32f) }
     var rotY by remember { mutableFloatStateOf(0.45f) }
     var zoomScale by remember { mutableFloatStateOf(1.0f) }
+    var panOffsetX by remember { mutableFloatStateOf(0f) }
+    var panOffsetY by remember { mutableFloatStateOf(0f) }
     var explodeFactor by remember { mutableFloatStateOf(0f) }
+    var layerPeelFactor by remember { mutableFloatStateOf(0f) }
+    var arDeskMode by remember { mutableStateOf(false) }
     var autoRotate by remember { mutableStateOf(true) }
     var wireframeOnly by remember { mutableStateOf(false) }
     var vseprMoleculeIdx by remember { mutableIntStateOf(0) }
+    var mechanismIdx by remember { mutableIntStateOf(0) }
+    var mechanismStep by remember { mutableIntStateOf(0) }
+    var showMechanismLab by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val arCamPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) arDeskMode = true
+        else onShowToast("Camera permission needed for AR 3D Desk Mode.")
+    }
 
     // Student Interactive Customization: Add Custom Part / Remove-Hide Existing Parts + Practical Quiz Test Mode
     val customAddedNodes = remember { mutableStateListOf<Colorful3DNode>() }
@@ -658,6 +706,7 @@ fun VisualLab3DScreen(
                                             onClick = {
                                                 folders.removeAll { it.id == topic.id }
                                                 models.removeAll { it.folderId == topic.id }
+                                                onDeleteFolder(topic.id)
                                             },
                                             modifier = Modifier.size(28.dp)
                                         ) {
@@ -757,6 +806,7 @@ fun VisualLab3DScreen(
                                 IconButton(
                                     onClick = {
                                         models.removeAll { it.id == current.id }
+                                        onDeleteModel(current.id)
                                         activeModel = models.firstOrNull()
                                     },
                                     modifier = Modifier.size(32.dp)
@@ -863,17 +913,21 @@ fun VisualLab3DScreen(
                                 .height(310.dp)
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(
-                                    Brush.radialGradient(
-                                        listOf(Color(0xFF131D36), Color(0xFF060912))
-                                    )
+                                    if (arDeskMode) Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
+                                    else Brush.radialGradient(listOf(Color(0xFF131D36), Color(0xFF060912)))
                                 )
-                                .border(1.dp, CyanSpark.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                                .border(1.dp, (if (arDeskMode) EmeraldRank else CyanSpark).copy(alpha = 0.55f), RoundedCornerShape(16.dp))
                                 .pointerInput(Unit) {
-                                    detectDragGestures { change, drag ->
-                                        change.consume()
+                                    detectTransformGestures { _, pan, zoom, _ ->
                                         autoRotate = false
-                                        rotY += drag.x * 0.012f
-                                        rotX += drag.y * 0.012f
+                                        if (zoom != 1f) {
+                                            zoomScale = (zoomScale * zoom).coerceIn(0.45f, 3.0f)
+                                            panOffsetX = (panOffsetX + pan.x).coerceIn(-220f, 220f)
+                                            panOffsetY = (panOffsetY + pan.y).coerceIn(-180f, 180f)
+                                        } else {
+                                            rotY += pan.x * 0.012f
+                                            rotX += pan.y * 0.012f
+                                        }
                                     }
                                 }
                                 .pointerInput(testModeActive, testTargetNode) {
@@ -898,9 +952,27 @@ fun VisualLab3DScreen(
                                     }
                                 }
                         ) {
+                            if (arDeskMode && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        val pv = PreviewView(ctx)
+                                        val pf = ProcessCameraProvider.getInstance(ctx)
+                                        pf.addListener({
+                                            runCatching {
+                                                val p = pf.get()
+                                                val prev = Preview.Builder().build().also { it.surfaceProvider = pv.surfaceProvider }
+                                                p.unbindAll()
+                                                p.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, prev)
+                                            }
+                                        }, ContextCompat.getMainExecutor(ctx))
+                                        pv
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                             Canvas(modifier = Modifier.fillMaxSize()) {
-                                val cx = size.width / 2f
-                                val cy = size.height / 2f
+                                val cx = size.width / 2f + panOffsetX
+                                val cy = size.height / 2f + panOffsetY
                                 val scale = (size.minDimension * 0.25f) * zoomScale
                                 val (nodes, edges) = currentGeometry
                                 val expansion = 1f + explodeFactor * 0.65f
@@ -938,11 +1010,13 @@ fun VisualLab3DScreen(
                                     }
                                 }
 
-                                // Painter's algorithm (back-to-front depth sort) for realistic 3D spheres
+                                // Painter's algorithm (back-to-front depth sort) for realistic 3D spheres + Layer Peel cut
                                 projected.sortedByDescending { it.third }.forEach { (node, pos, depthZ) ->
                                     val depthFactor = (1.15f - depthZ * 0.14f).coerceIn(0.68f, 1.45f)
-                                    val r = node.radius * depthFactor * zoomScale.coerceIn(0.7f, 1.5f)
+                                    val r = (node.radius * depthFactor * zoomScale.coerceIn(0.7f, 1.8f)).coerceAtLeast(1f)
                                     val isSelected = selectedNodeInfo?.id == node.id
+                                    val radialDist = kotlin.math.sqrt(node.x * node.x + node.y * node.y + node.z * node.z)
+                                    val peelAlpha = if (layerPeelFactor > 0.05f && radialDist > (2.6f - layerPeelFactor * 2.2f)) 0.16f else 1f
 
                                     if (isSelected) {
                                         drawCircle(
@@ -954,7 +1028,7 @@ fun VisualLab3DScreen(
 
                                     if (wireframeOnly) {
                                         drawCircle(
-                                            color = node.primaryColor,
+                                            color = node.primaryColor.copy(alpha = peelAlpha),
                                             radius = r,
                                             center = pos,
                                             style = Stroke(width = 3.5f)
@@ -964,13 +1038,13 @@ fun VisualLab3DScreen(
                                         drawCircle(
                                             brush = Brush.radialGradient(
                                                 colors = listOf(
-                                                    node.highlightColor,
-                                                    node.primaryColor,
-                                                    node.primaryColor.copy(alpha = 0.55f),
-                                                    Color(0xFF04070E)
+                                                    node.highlightColor.copy(alpha = peelAlpha),
+                                                    node.primaryColor.copy(alpha = peelAlpha),
+                                                    node.primaryColor.copy(alpha = 0.55f * peelAlpha),
+                                                    Color(0xFF04070E).copy(alpha = peelAlpha)
                                                 ),
                                                 center = Offset(pos.x - r * 0.32f, pos.y - r * 0.32f),
-                                                radius = r * 1.35f
+                                                radius = (r * 1.35f).coerceAtLeast(1f)
                                             ),
                                             radius = r,
                                             center = pos
@@ -985,24 +1059,26 @@ fun VisualLab3DScreen(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Surface(color = Color.Black.copy(alpha = 0.6f), shape = CircleShape) {
-                                    IconButton(onClick = { zoomScale = (zoomScale + 0.2f).coerceAtMost(2.2f) }, modifier = Modifier.size(32.dp)) {
+                                    IconButton(onClick = { zoomScale = (zoomScale + 0.25f).coerceAtMost(3.0f) }, modifier = Modifier.size(32.dp)) {
                                         Icon(Icons.Filled.ZoomIn, contentDescription = "Zoom In", tint = Color.White, modifier = Modifier.size(16.dp))
                                     }
                                 }
                                 Surface(color = Color.Black.copy(alpha = 0.6f), shape = CircleShape) {
-                                    IconButton(onClick = { zoomScale = (zoomScale - 0.2f).coerceAtLeast(0.5f) }, modifier = Modifier.size(32.dp)) {
+                                    IconButton(onClick = { zoomScale = (zoomScale - 0.25f).coerceAtLeast(0.45f) }, modifier = Modifier.size(32.dp)) {
                                         Icon(Icons.Filled.ZoomOut, contentDescription = "Zoom Out", tint = Color.White, modifier = Modifier.size(16.dp))
                                     }
                                 }
                                 Surface(color = Color.Black.copy(alpha = 0.6f), shape = CircleShape) {
-                                    IconButton(onClick = { rotX = 0.32f; rotY = 0.45f; zoomScale = 1f; explodeFactor = 0f }, modifier = Modifier.size(32.dp)) {
+                                    IconButton(onClick = {
+                                        rotX = 0.32f; rotY = 0.45f; zoomScale = 1f; panOffsetX = 0f; panOffsetY = 0f; explodeFactor = 0f
+                                    }, modifier = Modifier.size(32.dp)) {
                                         Icon(Icons.Filled.Refresh, contentDescription = "Reset Camera", tint = CyanSpark, modifier = Modifier.size(16.dp))
                                     }
                                 }
                             }
 
                             Text(
-                                text = "👆 Drag 360° • Tap any colored sphere to inspect",
+                                text = "👆 Drag 360° • Pinch Zoom/Move • Tap sphere to inspect",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White.copy(alpha = 0.78f),
                                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
@@ -1027,9 +1103,9 @@ fun VisualLab3DScreen(
                         }
                     }
 
-                    // Exploded View Slider
+                    // Exploded View & Layer Peel Sliders
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Explode Layers:", style = MaterialTheme.typography.labelSmall)
+                        Text("Explode:", style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(64.dp))
                         Slider(
                             value = explodeFactor,
                             onValueChange = { explodeFactor = it },
@@ -1037,8 +1113,17 @@ fun VisualLab3DScreen(
                             modifier = Modifier.weight(1f).height(26.dp)
                         )
                     }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Layer Peel:", style = MaterialTheme.typography.labelSmall, color = CyanSpark, modifier = Modifier.width(64.dp))
+                        Slider(
+                            value = layerPeelFactor,
+                            onValueChange = { layerPeelFactor = it },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.weight(1f).height(26.dp)
+                        )
+                    }
 
-                    // Interactive Action Chips: Auto-Rotate, Wireframe, Add Part, Test Mode
+                    // Interactive Action Chips: Auto-Rotate, Wireframe, AR Desk Mode, Mechanism Stepper, Add Part, Test Mode
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1046,13 +1131,30 @@ fun VisualLab3DScreen(
                         FilterChip(
                             selected = autoRotate,
                             onClick = { autoRotate = !autoRotate },
-                            leadingIcon = { Icon(Icons.Filled.ThreeDRotation, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                            leadingIcon = { Icon(Icons.Filled.Autorenew, contentDescription = null, modifier = Modifier.size(14.dp)) },
                             label = { Text(if (autoRotate) "360° Auto" else "Manual") }
                         )
                         FilterChip(
                             selected = wireframeOnly,
                             onClick = { wireframeOnly = !wireframeOnly },
                             label = { Text(if (wireframeOnly) "Wireframe" else "Colorful 3D") }
+                        )
+                        FilterChip(
+                            selected = arDeskMode,
+                            onClick = {
+                                if (arDeskMode) arDeskMode = false
+                                else if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                    arDeskMode = true
+                                } else {
+                                    arCamPermLauncher.launch(Manifest.permission.CAMERA)
+                                }
+                            },
+                            label = { Text(if (arDeskMode) "📷 AR Desk ON" else "📷 AR Desk") }
+                        )
+                        FilterChip(
+                            selected = showMechanismLab,
+                            onClick = { showMechanismLab = !showMechanismLab },
+                            label = { Text("⚗️ Mechanism Stepper") }
                         )
                         FilterChip(
                             selected = false,
@@ -1073,6 +1175,92 @@ fun VisualLab3DScreen(
                             leadingIcon = { Icon(Icons.Filled.Quiz, contentDescription = null, modifier = Modifier.size(14.dp)) },
                             label = { Text(if (testModeActive) "Exit 3D Test" else "🧪 Test on 3D") }
                         )
+                    }
+
+                    if (showMechanismLab) {
+                        val mechs = listOf(
+                            Triple(
+                                "SN2 (Backside Inversion)",
+                                "Rate = k[R-X][Nu⁻] • Polar Aprotic • 1° > 2° > 3°",
+                                listOf(
+                                    "Step 1: Nu⁻ attacks C from 180° opposite to leaving group X⁻ (curved arrow → C)",
+                                    "Step 2: Pentavalent Transition State [Nu---C---X]‡ (sp² planar carbon)",
+                                    "Step 3: Leaving group X⁻ departs → 100% Walden Inversion of configuration!"
+                                )
+                            ),
+                            Triple(
+                                "SN1 (Carbocation Intermediate)",
+                                "Rate = k[R-X] • Polar Protic • 3° > 2° > 1°",
+                                listOf(
+                                    "Step 1 (RDS): Slow C–X bond heterolysis → Planar sp² Carbocation intermediate",
+                                    "Step 2: Hydride/Methyl shift if a more stable 3° or resonance carbocation forms",
+                                    "Step 3: Nu⁻ attacks from both front & back faces → Racemization (±)!"
+                                )
+                            ),
+                            Triple(
+                                "Aldol Condensation",
+                                "α-H Aldehyde/Ketone + dil. NaOH → β-hydroxy carbonyl → α,β-unsaturated",
+                                listOf(
+                                    "Step 1: OH⁻ abstracts acidic α-H → Resonance-stabilized Enolate nucleophile",
+                                    "Step 2: Enolate attacks electrophilic carbonyl C=O of 2nd molecule (arrow → C=O)",
+                                    "Step 3: Protonation gives Aldol; heating (−H₂O) yields conjugated Enone!"
+                                )
+                            ),
+                            Triple(
+                                "Cannizzaro Reaction",
+                                "No α-H (HCHO, PhCHO) + conc. NaOH → Disproportionation",
+                                listOf(
+                                    "Step 1: OH⁻ attacks carbonyl C=O forming tetrahedral oxyanion intermediate",
+                                    "Step 2 (RDS): Direct Hydride (H⁻) transfer to second aldehyde molecule",
+                                    "Step 3: Rapid proton exchange → Alcohol + Carboxylate salt (RCOO⁻Na⁺)!"
+                                )
+                            )
+                        )
+                        val curMech = mechs[mechanismIdx % mechs.size]
+                        val curStepText = curMech.third[mechanismStep % curMech.third.size]
+                        Surface(
+                            color = VioletAi.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().border(1.dp, VioletAi.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("⚗️ Animated Mechanism Stepper", style = MaterialTheme.typography.titleSmall, color = VioletAi)
+                                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf("SN2", "SN1", "Aldol", "Cannizzaro").forEachIndexed { mIdx, mName ->
+                                        FilterChip(
+                                            selected = mechanismIdx == mIdx,
+                                            onClick = { mechanismIdx = mIdx; mechanismStep = 0 },
+                                            label = { Text(mName) }
+                                        )
+                                    }
+                                }
+                                Text(curMech.first, style = MaterialTheme.typography.labelLarge, color = GoldShield)
+                                Text(curMech.second, style = MaterialTheme.typography.labelSmall, color = CyanSpark)
+                                Canvas(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(64.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFF070B14))
+                                ) {
+                                    val cy = size.height / 2f
+                                    val x1 = size.width * 0.2f
+                                    val x2 = size.width * 0.5f
+                                    val x3 = size.width * 0.8f
+                                    drawCircle(Color(0xFF22D3EE), radius = 16f, center = Offset(x1, cy))
+                                    drawCircle(Color(0xFFF59E0B), radius = 18f, center = Offset(x2, cy))
+                                    drawCircle(Color(0xFFEF4444), radius = 15f, center = Offset(x3, cy))
+                                    val arrowStart = if (mechanismStep == 0) Offset(x1 + 18f, cy - 12f) else Offset(x2 + 18f, cy - 12f)
+                                    val arrowEnd = if (mechanismStep == 0) Offset(x2 - 18f, cy - 12f) else Offset(x3 - 18f, cy - 12f)
+                                    drawLine(Color(0xFF10B981), arrowStart, arrowEnd, strokeWidth = 5f)
+                                }
+                                Text(curStepText, style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = { mechanismStep = (mechanismStep + 2) % 3 }, modifier = Modifier.weight(1f)) { Text("Prev Step") }
+                                    Button(onClick = { mechanismStep = (mechanismStep + 1) % 3 }, modifier = Modifier.weight(1f)) { Text("Next Step (${(mechanismStep % 3) + 1}/3)") }
+                                }
+                            }
+                        }
                     }
 
                     // Selected Part Explanation Box (Hindi Medium)
@@ -1244,6 +1432,7 @@ fun VisualLab3DScreen(
                             topicName = adminTopicInput.trim()
                         )
                         folders.add(created)
+                        onSaveFolder(created)
                         selectedSubject = created.subjectName
                         selectedChapter = created.chapterName
                         selectedTopicFolder = created
@@ -1257,15 +1446,41 @@ fun VisualLab3DScreen(
     }
 
     // Admin Add / Edit 3D Model Dialog (AI Generate 3D / .glb or Code / Video / External Link)
+    // Admin Add / Edit 3D Model Dialog (AI Generate Chemistry Compound / Science 3D + Live Preview + Public Publish)
     if (showAdminModelDialog && isAdmin) {
         AlertDialog(
             onDismissRequest = { showAdminModelDialog = false },
-            title = { Text(if (editingModel != null) "✏️ Edit 3D Model" else "🧬 Add / AI Generate 3D Model") },
+            title = { Text(if (editingModel != null) "✏️ Edit 3D Model" else "🧬 Admin AI Chemistry & Science 3D Generator") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Text("🧪 Quick Chemistry Compound & Science Presets:", style = MaterialTheme.typography.labelSmall, color = GoldShield)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            "Glucose (C₆H₁₂O₆)" to "Glucose D-Glucopyranose 3D Cyclic Structure with Hydroxy groups",
+                            "Benzene (C₆H₆)" to "Benzene Aromatic Ring sp² carbons delocalized pi electrons",
+                            "Methane (CH₄)" to "Methane Tetrahedral 109.5 degrees sp3 hybridization",
+                            "Water (H₂O)" to "Water V-shape bent molecule 104.5 degrees lp-lp repulsion",
+                            "ATP Molecule" to "Adenosine Triphosphate high-energy phosphoanhydride bonds",
+                            "Hemoglobin" to "Hemoglobin Fe-porphyrin oxygen transporter core"
+                        ).forEach { (label, promptText) ->
+                            FilterChip(
+                                selected = adminModelTitle == promptText,
+                                onClick = {
+                                    adminModelTitle = promptText
+                                    adminModelDesc = "Advanced 3D Colorful Atomic & Bond Structure for $label (NCERT Verified)."
+                                    adminModelNcert = "NCERT Advanced Chemistry • $label"
+                                },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1282,19 +1497,19 @@ fun VisualLab3DScreen(
                     OutlinedTextField(
                         value = adminModelTitle,
                         onValueChange = { adminModelTitle = it },
-                        label = { Text("3D Model Title / AI Prompt") },
+                        label = { Text("Compound / Structure Name & AI Prompt") },
                         singleLine = true
                     )
                     OutlinedTextField(
                         value = adminModelNcert,
                         onValueChange = { adminModelNcert = it },
-                        label = { Text("NCERT Reference") },
+                        label = { Text("NCERT Reference & Hybridization") },
                         singleLine = true
                     )
                     OutlinedTextField(
                         value = adminModelDesc,
                         onValueChange = { adminModelDesc = it },
-                        label = { Text("Hindi Explanation & Annotations") },
+                        label = { Text("Hindi Explanation, Bond Angle & Stereochemistry") },
                         minLines = 2
                     )
 
@@ -1303,18 +1518,18 @@ fun VisualLab3DScreen(
                             onClick = {
                                 val subj = selectedSubject ?: adminSubjInput
                                 val chap = selectedChapter ?: adminChapInput
-                                val top = selectedTopicFolder?.topicName ?: adminTopicInput.ifBlank { "3D Structure" }
+                                val top = selectedTopicFolder?.topicName ?: adminTopicInput.ifBlank { "Chemistry Compound 3D" }
                                 isAiGenerating3D = true
-                                onGenerateAi3DModel(subj, chap, top, adminModelTitle.ifBlank { top }) { res ->
+                                onGenerateAi3DModel(subj, chap, top, adminModelTitle.ifBlank { "Advanced Chemistry 3D Structure" }) { res ->
                                     isAiGenerating3D = false
                                     res.onSuccess { generated ->
                                         adminModelTitle = generated.title
                                         adminModelDesc = generated.descriptionHindi
                                         adminModelNcert = generated.ncertRef
                                         adminCodeOrUrlInput = generated.codeOrUrl
-                                        onShowToast("✨ AI 3D Model तैयार है! Save दबाकर पब्लिश करें।")
+                                        onShowToast("✨ AI Advanced 3D Chemistry structure ready for Live Preview!")
                                     }.onFailure {
-                                        onShowToast("⚠️ AI 3D जनरेशन त्रुटि: ${it.message}")
+                                        onShowToast("⚠️ AI 3D Generation error: ${it.message}")
                                     }
                                 }
                             },
@@ -1327,43 +1542,59 @@ fun VisualLab3DScreen(
                             } else {
                                 Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("✨ AI Generate Interactive 3D Code")
+                                Text("✨ AI Generate Advanced Colorful 3D Structure")
                             }
                         }
                     }
 
-                    if (adminSourceType == ThreeDSourceType.GLB_OR_CODE || adminSourceType == ThreeDSourceType.VIDEO_3D) {
-                        OutlinedButton(
-                            onClick = { glbOrVideoPicker.launch(arrayOf("*/*")) },
-                            modifier = Modifier.fillMaxWidth()
+                    if (adminCodeOrUrlInput.isNotBlank() && adminSourceType == ThreeDSourceType.AI_GENERATED) {
+                        Text("📺 Live 3D Preview (Test before publishing):", style = MaterialTheme.typography.labelSmall, color = CyanSpark)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF070B14))
+                                .border(1.dp, EmeraldRank, RoundedCornerShape(10.dp))
                         ) {
-                            Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (adminSourceType == ThreeDSourceType.VIDEO_3D) "Pick 3D Video File" else "Pick .glb / .gltf / HTML File")
+                            AndroidView(
+                                factory = { ctx ->
+                                    WebView(ctx).apply {
+                                        settings.javaScriptEnabled = true
+                                        webViewClient = WebViewClient()
+                                    }
+                                },
+                                update = { webView ->
+                                    webView.loadDataWithBaseURL("https://dinu-3d.local/", adminCodeOrUrlInput, "text/html", "UTF-8", null)
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
                         }
                     }
 
                     OutlinedTextField(
                         value = adminCodeOrUrlInput,
                         onValueChange = { adminCodeOrUrlInput = it },
-                        label = {
-                            Text(
-                                when (adminSourceType) {
-                                    ThreeDSourceType.AI_GENERATED -> "Generated Interactive HTML-3D Code"
-                                    ThreeDSourceType.GLB_OR_CODE -> "Paste Three.js / HTML Code or .glb URL"
-                                    ThreeDSourceType.VIDEO_3D -> "3D Video URL or Selected File URI"
-                                    else -> "External 3D Link (Sketchfab / BioDigital / MolView)"
-                                }
-                            )
-                        },
+                        label = { Text("Generated Interactive HTML-3D / WebGL Code") },
                         minLines = 3,
-                        maxLines = 6
+                        maxLines = 5
                     )
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    val targetFolder = selectedTopicFolder ?: folders.first()
+                    val targetFolder = selectedTopicFolder ?: folders.firstOrNull {
+                        it.subjectName.equals(adminSubjInput, ignoreCase = true)
+                    } ?: folders.firstOrNull() ?: ThreeDTopicFolder(
+                        id = "f_chem_bond_vsepr",
+                        subjectName = "Chemistry",
+                        chapterName = "Chemical Bonding",
+                        topicName = adminModelTitle.take(28).ifBlank { "3D Compound" }
+                    )
+                    if (folders.none { it.id == targetFolder.id }) {
+                        folders.add(targetFolder)
+                        onSaveFolder(targetFolder)
+                    }
                     val newItem = ThreeDModelItem(
                         id = editingModel?.id ?: "3d_${UUID.randomUUID().toString().take(8)}",
                         folderId = targetFolder.id,
@@ -1371,7 +1602,7 @@ fun VisualLab3DScreen(
                         chapterName = targetFolder.chapterName,
                         topicName = targetFolder.topicName,
                         title = adminModelTitle.trim().ifBlank { "${targetFolder.topicName} 3D" },
-                        descriptionHindi = adminModelDesc.trim().ifBlank { "360° इंटरैक्टिव 3D मॉडल" },
+                        descriptionHindi = adminModelDesc.trim().ifBlank { "Advanced Colorful 3D Chemistry Structure" },
                         ncertRef = adminModelNcert.trim(),
                         sourceType = adminSourceType,
                         presetKey = editingModel?.presetKey.orEmpty(),
@@ -1383,10 +1614,10 @@ fun VisualLab3DScreen(
                     } else {
                         models.add(0, newItem)
                     }
+                    onPublishModel(newItem)
                     activeModel = newItem
                     showAdminModelDialog = false
-                    onShowToast("✅ 3D Model saved & published!")
-                }) { Text("Save & Publish") }
+                }) { Text("🚀 Publish Publicly") }
             },
             dismissButton = { TextButton(onClick = { showAdminModelDialog = false }) { Text("Cancel") } }
         )

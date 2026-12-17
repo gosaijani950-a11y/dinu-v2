@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -54,6 +55,8 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -104,6 +107,7 @@ import com.example.data.seed.NeetQuestionBank
 import com.example.ui.theme.BiologyEmerald
 import com.example.ui.theme.ChemistryAmber
 import com.example.ui.theme.CobaltAccent
+import com.example.ui.theme.CyanSpark
 import com.example.ui.theme.DinuCrimson
 import com.example.ui.theme.EmeraldRank
 import com.example.ui.theme.GoldShield
@@ -396,6 +400,21 @@ fun PracticeScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                PrepModeCard("NTA 180-Q CBT", "Full 3h Exam Mock", Icons.Filled.Timer, DinuCrimson) {
+                    onOpenSubScreen(SubScreen.NTA_180_CBT)
+                }
+                PrepModeCard("OMR Cam Scanner", "Scan Physical Sheet", Icons.Filled.DocumentScanner, GoldShield) {
+                    onOpenSubScreen(SubScreen.OMR_SCANNER)
+                }
+                PrepModeCard("720 Predictor", "AIR & What-If Sim", Icons.Filled.TrendingUp, EmeraldRank) {
+                    onOpenSubScreen(SubScreen.SCORE_TRAJECTORY)
+                }
+                PrepModeCard("Error DNA & Voice", "AI Socratic Mentor", Icons.Filled.Psychology, VioletAi) {
+                    onOpenSubScreen(SubScreen.AI_MENTOR_HUB)
+                }
+                PrepModeCard("Phy/Chem Sim Lab", "Live Canvas Physics", Icons.Filled.Science, CyanSpark) {
+                    onOpenSubScreen(SubScreen.PHYSICS_CHEM_SIM)
+                }
                 PrepModeCard("Video & Doc Quiz", "YouTube / PDF AI", Icons.Filled.OndemandVideo, CobaltAccent) {
                     onOpenSubScreen(SubScreen.VIDEO_DOC_QUIZ)
                 }

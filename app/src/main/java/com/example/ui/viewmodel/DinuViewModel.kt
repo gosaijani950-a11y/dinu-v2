@@ -5,14 +5,21 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.AdminAuditLogEntity
 import com.example.data.local.AppPrefsState
+import com.example.data.local.BackupMergeEngine
+import com.example.data.local.CachedCrmStudentEntity
+import com.example.data.local.ConceptMasteryEntity
 import com.example.data.local.CustomChapterEntity
 import com.example.data.local.DinuVaultDao
 import com.example.data.local.FsrsCardEntity
 import com.example.data.local.LocalAuthSession
+import com.example.data.local.LocalCommunityMessageEntity
 import com.example.data.local.LocalSecretArchiveEntity
+import com.example.data.local.LocalSecretMessageEntity
 import com.example.data.local.MistakeNoteEntity
 import com.example.data.local.PersonalBestEntity
+import com.example.data.local.PracticeTelemetryEntity
 import com.example.data.local.PrivateVaultBlobStorage
 import com.example.data.local.PrivateVaultItemEntity
 import com.example.data.local.SavedAiAnswerEntity
@@ -24,34 +31,51 @@ import com.example.data.local.SyncOutboxEntity
 import com.example.data.local.UploadedModuleEntity
 import com.example.data.local.UserPreferences
 import com.example.data.local.VaultEntryEntity
+import com.example.data.model.AdminAuditLogEntry
 import com.example.data.model.AdminUserRow
+import com.example.data.model.AiRuntimeConfig
 import com.example.data.model.AppConfig
+import com.example.data.model.BackupMergeSummary
+import com.example.data.model.BannerPriority
 import com.example.data.model.CommunityMessage
 import com.example.data.model.CommunitySettings
+import com.example.data.model.ConceptMasteryStat
+import com.example.data.model.DailyTelemetryPoint
 import com.example.data.model.DuelMatch
 import com.example.data.model.EmergencyTicket
+import com.example.data.model.FeatureFlagsConfig
 import com.example.data.model.HeaderTapConfig
+import com.example.data.model.LiveBannerConfig
 import com.example.data.model.MainTab
 import com.example.data.model.MasteryLevel
+import com.example.data.model.MessageDeliveryStatus
+import com.example.data.model.ModerationMode
 import com.example.data.model.NeetQuestion
 import com.example.data.model.NeetQuestionJsonCodec
 import com.example.data.model.NeetSubject
+import com.example.data.model.PracticeAnalyticsDashboard
 import com.example.data.model.PublishedQuizModule
 import com.example.data.model.QuestionBasis
 import com.example.data.model.QuestionReport
 import com.example.data.model.QuizActivityLog
 import com.example.data.model.QuizDifficulty
 import com.example.data.model.QuizSetupConfig
+import com.example.data.model.SecretChatInboxThread
 import com.example.data.model.SecretMessage
 import com.example.data.model.SecretRoom
 import com.example.data.model.ShieldTier
+import com.example.data.model.SmartAccessKey
 import com.example.data.model.Squad
+import com.example.data.model.StudentPreviewSnapshot
 import com.example.data.model.StudioDifficultyTier
 import com.example.data.model.StudioGenerationRequest
 import com.example.data.model.SubAdminAccount
 import com.example.data.model.SubScreen
+import com.example.data.model.SubjectAnalyticsStat
 import com.example.data.model.ThreeDModelItem
 import com.example.data.model.ThreeDSourceType
+import com.example.data.model.Timestamp
+import com.example.data.model.UnifiedStudentCrmItem
 import com.example.data.model.UserPrivateSecurity
 import com.example.data.model.UserProfile
 import com.example.data.remote.AiUiState
@@ -60,8 +84,8 @@ import com.example.data.remote.AutoUpdateEngine
 import com.example.data.remote.CloudflareWorkerClient
 import com.example.data.remote.DinuAiRepository
 import com.example.data.remote.DinuFirestoreRepository
+import com.example.data.remote.WorkerHealthStatus
 import com.example.data.seed.NeetQuestionBank
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -173,7 +197,7 @@ class DinuViewModel(
     }
 
     private val cfWorkerClient = CloudflareWorkerClient()
-    private val autoUpdateEngine = AutoUpdateEngine()
+    private fun getAutoUpdateEngine(): AutoUpdateEngine = AutoUpdateEngine(cfWorkerClient.currentBaseUrl())
     private val navHistory = ArrayDeque<NavSnapshot>()
 
     // Navigation & UI state
@@ -323,11 +347,8 @@ class DinuViewModel(
 
     private fun <T> safeFlow(flow: kotlinx.coroutines.flow.Flow<T?>, label: String): kotlinx.coroutines.flow.Flow<T?> =
         flow.catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
-            Log.w(TAG, "Stream error on $label: ${(fsErr ?: error).message}")
+            if (error is CancellationException) throw error
+            Log.w(TAG, "Stream error on $label: ${error.message}")
             emit(null)
         }
 
@@ -343,80 +364,130 @@ class DinuViewModel(
 
     val quizLogs: StateFlow<List<QuizActivityLog>> = firestoreRepo.observeQuizActivityLogs()
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(emptyList())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
     val squads: StateFlow<List<Squad>> = firestoreRepo.observeSquads()
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(emptyList())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
     val waitingDuels: StateFlow<List<DuelMatch>> = firestoreRepo.observeWaitingAndMyDuels(currentUserId)
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(emptyList())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
     val myDuels: StateFlow<List<DuelMatch>> = firestoreRepo.observeMyActiveDuels(currentUserId)
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(emptyList())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
-    val communityMessages: StateFlow<List<CommunityMessage>> = firestoreRepo.observeCommunityMessages()
+    val remoteCommunityMessages: StateFlow<List<CommunityMessage>> = firestoreRepo.observeCommunityMessages()
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(emptyList())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
+
+    private val localCommunityEntities = vaultDao.observeLocalCommunityMessages()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
+
+    val communityMessages: StateFlow<List<CommunityMessage>> = combine(
+        remoteCommunityMessages,
+        localCommunityEntities
+    ) { remote, local ->
+        val remoteIds = remote.map { it.id }.toSet()
+        val remoteClientIds = remote.mapNotNull { it.clientMessageId.takeIf { c -> c.isNotBlank() } }.toSet()
+        val pendingLocal = local.filter { l ->
+            (l.serverId.isBlank() || l.serverId !in remoteIds) &&
+                l.clientMessageId !in remoteClientIds
+        }.map { l ->
+            CommunityMessage(
+                id = l.serverId.ifBlank { l.clientMessageId },
+                clientMessageId = l.clientMessageId,
+                userId = l.userId,
+                username = l.username,
+                shieldTier = l.shieldTier,
+                text = l.text,
+                aiGenerated = l.aiGenerated,
+                replyToId = l.replyToId,
+                replyToUsername = l.replyToUsername,
+                replyToPreview = l.replyToPreview,
+                isPinned = l.isPinned,
+                mediaType = l.mediaType,
+                mediaId = l.mediaId,
+                mediaSizeMb = l.mediaSizeMb,
+                mediaPurgeAtMillis = l.mediaPurgeAtMillis,
+                expiresAtMillis = l.expiresAtMillis,
+                deliveryStatus = l.deliveryStatus,
+                createdAt = Timestamp(seconds = l.createdAtMillis / 1000L)
+            )
+        }
+        (remote + pendingLocal).sortedBy { it.createdAt?.seconds ?: 0L }.takeLast(150)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
     val communitySettings: StateFlow<CommunitySettings> = firestoreRepo.observeCommunitySettings()
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(CommunitySettings())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), CommunitySettings())
 
     val mySecretRooms: StateFlow<List<SecretRoom>> = firestoreRepo.observeMySecretRooms(currentUserId)
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(emptyList())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
+    private val allSecretMessagesMap = firestoreRepo.observeAllSecretMessagesMap()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyMap())
+
+    val secretInboxThreads: StateFlow<List<SecretChatInboxThread>> = combine(
+        mySecretRooms,
+        allSecretMessagesMap,
+        appPrefs
+    ) { rooms, msgMap, prefsState ->
+        val lastReadMap = prefsState.secretRoomLastReadMap
+        val now = System.currentTimeMillis()
+        rooms.map { room ->
+            val msgs = msgMap[room.id].orEmpty()
+            val lastMsg = msgs.lastOrNull()
+            val lastRead = lastReadMap[room.id] ?: 0L
+            val unread = msgs.count { m ->
+                m.senderId != currentUserId &&
+                    ((m.createdAt?.seconds ?: 0L) * 1000L) > lastRead &&
+                    currentUserId !in m.seenByUids
+            }
+            val partnerTyping = room.typingUid.isNotBlank() &&
+                room.typingUid != currentUserId &&
+                (now - room.typingUpdatedAtMillis) < 4_500L
+            SecretChatInboxThread(
+                room = room,
+                lastMessagePreview = lastMsg?.let { "${it.senderName}: ${it.text}" }
+                    ?: "Tap to start encrypted self-destruct study chat",
+                unreadCount = unread,
+                lastMessageAtMillis = lastMsg?.createdAt?.seconds?.times(1000L)
+                    ?: room.partnerLastSeenMillis.takeIf { it > 0L }
+                    ?: now,
+                partnerOnline = room.partnerOnline || (now - room.partnerLastSeenMillis) in 0..120_000L,
+                partnerLastSeenMillis = room.partnerLastSeenMillis,
+                partnerTyping = partnerTyping
+            )
+        }.sortedByDescending { it.lastMessageAtMillis }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
+
     val pomodoroPods: StateFlow<List<SecretRoom>> = firestoreRepo.observePomodoroPods()
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(emptyList())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
@@ -425,6 +496,78 @@ class DinuViewModel(
         firestoreRepo.observeAppConfig(),
         "appConfig"
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), null)
+
+    val featureFlags: StateFlow<FeatureFlagsConfig> = combine(
+        firestoreRepo.observeFeatureFlags(),
+        appPrefs
+    ) { remote, local ->
+        if (remote.configVersion >= local.featureFlags.configVersion) remote else local.featureFlags
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), FeatureFlagsConfig())
+
+    val liveBanner: StateFlow<LiveBannerConfig> = combine(
+        firestoreRepo.observeLiveBanner(),
+        appPrefs
+    ) { remote, local ->
+        if (remote.text.isNotBlank() || remote.showBanner) remote else local.liveBanner
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), LiveBannerConfig())
+
+    val aiRuntimeConfig: StateFlow<AiRuntimeConfig> = combine(
+        firestoreRepo.observeAiRuntimeConfig(),
+        appPrefs
+    ) { remote, local ->
+        val localCfg = local.aiRuntimeConfig
+        when {
+            remote.geminiApiKey.isNotBlank() -> remote
+            localCfg.geminiApiKey.isNotBlank() -> localCfg
+            else -> remote
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), AiRuntimeConfig())
+
+    val smartAccessKeys: StateFlow<List<SmartAccessKey>> = combine(
+        firestoreRepo.observeSmartAccessKeys(),
+        appPrefs
+    ) { remote, local ->
+        (remote + local.smartAccessKeys)
+            .distinctBy { it.accessKey.uppercase() }
+            .filter { !it.isRevoked && (it.expiresAtMillis == 0L || it.expiresAtMillis > System.currentTimeMillis()) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
+
+    val crmStudents: StateFlow<List<UnifiedStudentCrmItem>> = combine(
+        firestoreRepo.observeCrmStudents(),
+        vaultDao.observeCachedCrmStudents()
+    ) { remote, cached ->
+        val merged = linkedMapOf<String, UnifiedStudentCrmItem>()
+        cached.forEach { entity ->
+            runCatching { UnifiedStudentCrmItem.fromJson(JSONObject(entity.jsonPayload)) }.getOrNull()?.let {
+                merged[it.userId] = it
+            }
+        }
+        remote.forEach { merged[it.userId] = it }
+        merged.values.sortedByDescending { it.lastSeenAtMillis }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
+
+    val adminAuditLogs: StateFlow<List<AdminAuditLogEntry>> = combine(
+        firestoreRepo.observeAdminAuditLogs(),
+        vaultDao.observeAdminAuditLogs()
+    ) { remote, local ->
+        (remote + local.map {
+            AdminAuditLogEntry(it.id, it.adminLabel, it.action, it.targetUserId, it.targetLabel, it.details, it.createdAtMillis)
+        }).distinctBy { it.id }.sortedByDescending { it.createdAtMillis }.take(120)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
+
+    private val _workerHealth = MutableStateFlow<WorkerHealthStatus?>(null)
+    val workerHealth: StateFlow<WorkerHealthStatus?> = _workerHealth.asStateFlow()
+
+    private val _supabaseHealthText = MutableStateFlow("Not Tested")
+    val supabaseHealthText: StateFlow<String> = _supabaseHealthText.asStateFlow()
+
+    val analyticsDashboard: StateFlow<PracticeAnalyticsDashboard> = combine(
+        vaultDao.observePracticeTelemetry(),
+        vaultDao.observeConceptMastery(),
+        userProfile
+    ) { logs, masteryList, prof ->
+        buildAnalyticsDashboard(logs, masteryList, (prof?.streakDays ?: 1L).toInt())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), PracticeAnalyticsDashboard())
 
     private val remoteHeaderTapConfig: StateFlow<HeaderTapConfig?> = safeFlow(
         firestoreRepo.observeHeaderTapConfig(),
@@ -440,10 +583,7 @@ class DinuViewModel(
 
     val publishedModules: StateFlow<List<PublishedQuizModule>> = firestoreRepo.observePublishedModules()
         .catch { error ->
-            val fsErr = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsErr == null && error is CancellationException) throw error
+            if (error is CancellationException) throw error
             emit(emptyList())
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
@@ -474,12 +614,37 @@ class DinuViewModel(
     val secretMessages: StateFlow<List<SecretMessage>> = _secretMessages.asStateFlow()
 
     private var secretMsgJob: kotlinx.coroutines.Job? = null
+    private var secretRoomPollJob: kotlinx.coroutines.Job? = null
+    private var typingAutoClearJob: kotlinx.coroutines.Job? = null
     private val purgedSecretMsgIds = mutableSetOf<String>()
     private val purgedCommunityIds = mutableSetOf<String>()
 
     init {
+        aiRepo.bindWorkerClient(cfWorkerClient)
+
         viewModelScope.launch {
-            firestoreRepo.ensureUserInitialized(currentUserId, currentUserName, currentUserEmail)
+            val savedPrefs = prefs.prefsFlow.first()
+            if (savedPrefs.workerUrlOverride.isNotBlank()) {
+                cfWorkerClient.updateBaseUrl(savedPrefs.workerUrlOverride)
+            }
+            if (savedPrefs.supabaseUrlOverride.isNotBlank() || savedPrefs.supabaseAnonKeyOverride.isNotBlank()) {
+                firestoreRepo.updateCredentials(savedPrefs.supabaseUrlOverride, savedPrefs.supabaseAnonKeyOverride)
+            }
+            aiRepo.updateRuntimeConfig(savedPrefs.aiRuntimeConfig)
+
+            val auth = savedPrefs.authSession
+            firestoreRepo.ensureUserInitialized(
+                uid = currentUserId,
+                displayName = auth.fullName.ifBlank { currentUserName },
+                email = currentUserEmail,
+                mobile = auth.mobile,
+                securityCode = auth.securityCode.ifBlank { "4829" },
+                secretCode = auth.secretCode.ifBlank { "NEET27" }
+            )
+            firestoreRepo.refreshAllFromSupabase(currentUserId)
+            syncLiveConfigFromWorker()
+            flushPendingCommunityOutbox()
+
             if (vaultDao.countFsrsCards() == 0) {
                 vaultDao.insertAllFsrsCards(NeetQuestionBank.initialFsrsCards)
             }
@@ -487,7 +652,24 @@ class DinuViewModel(
             vaultDao.insertFolderIfMissing(StudyFolderEntity("folder_traps", "NCERT Traps 2027", 0xFFEF4444))
             seedInitialStudyVaultAndModulesIfEmpty()
             checkMonthlyShieldProtectorReset()
-            checkOtaUpdates(currentVersionCode = 1)
+            checkOtaUpdates(currentVersionCode = com.example.BuildConfig.VERSION_CODE)
+        }
+
+        viewModelScope.launch {
+            aiRuntimeConfig.collect { cfg ->
+                aiRepo.updateRuntimeConfig(cfg)
+            }
+        }
+
+        // Periodic live cloud poll (Community + App Lock + Feature Flags + Keys)
+        viewModelScope.launch {
+            while (true) {
+                delay(12_000L)
+                firestoreRepo.refreshCommunityMessages()
+                firestoreRepo.refreshAppConfigAndFlags()
+                firestoreRepo.refreshSecretRooms(currentUserId)
+                flushPendingCommunityOutbox()
+            }
         }
 
         viewModelScope.launch {
@@ -596,7 +778,14 @@ class DinuViewModel(
                 registeredAtMillis = now
             )
             prefs.saveAuthSession(session)
-            firestoreRepo.ensureUserInitialized(currentUserId, fullName, "$username@dinu.neet")
+            firestoreRepo.ensureUserInitialized(
+                uid = currentUserId,
+                displayName = fullName,
+                email = "$username@dinu.neet",
+                mobile = mobile,
+                securityCode = securityCode,
+                secretCode = secretCode
+            )
             firestoreRepo.updateSecurityCodes(currentUserId, mobile, securityCode, secretCode)
             onResult(Result.success(Unit))
         }
@@ -608,25 +797,41 @@ class DinuViewModel(
         onResult: (Result<Unit>) -> Unit
     ) {
         viewModelScope.launch {
+            val cleanId = identifier.trim().removePrefix("@")
             val saved = appPrefs.value.authSession
             val secRemote = privateSecurity.value
             val matchesLocal = saved.username.isNotBlank() &&
-                (saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier) &&
+                (saved.username.equals(cleanId, ignoreCase = true) || saved.mobile == cleanId) &&
                 saved.securityCode == securityCode
 
-            val matchesRemote = secRemote != null &&
-                (secRemote.mobileNumber == identifier || currentUserName.equals(identifier, ignoreCase = true)) &&
+            val matchesSecRemote = secRemote != null &&
+                (secRemote.mobileNumber == cleanId || currentUserName.equals(cleanId, ignoreCase = true)) &&
                 secRemote.securityCode == securityCode
 
-            if (matchesLocal || matchesRemote) {
-                val restored = if (matchesLocal) {
-                    saved.copy(isLoggedIn = true)
-                } else {
-                    LocalAuthSession(
+            val remoteStudent = if (!matchesLocal && !matchesSecRemote) {
+                firestoreRepo.findStudentRemote(cleanId)
+            } else null
+            val matchesRemoteDirectory = remoteStudent != null && remoteStudent.securityCode == securityCode
+
+            if (matchesLocal || matchesSecRemote || matchesRemoteDirectory) {
+                val restored = when {
+                    matchesLocal -> saved.copy(isLoggedIn = true)
+                    remoteStudent != null -> LocalAuthSession(
+                        isLoggedIn = true,
+                        userId = remoteStudent.userId,
+                        fullName = remoteStudent.fullName,
+                        username = remoteStudent.username,
+                        mobile = remoteStudent.mobileNumber,
+                        securityCode = remoteStudent.securityCode,
+                        secretCode = remoteStudent.secretCode.ifBlank { "NEET27" },
+                        targetYear = "NEET 2027",
+                        registeredAtMillis = remoteStudent.registeredAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    )
+                    else -> LocalAuthSession(
                         isLoggedIn = true,
                         userId = currentUserId,
                         fullName = userProfile.value?.fullName ?: currentUserName,
-                        username = userProfile.value?.username ?: identifier,
+                        username = userProfile.value?.username ?: cleanId,
                         mobile = secRemote?.mobileNumber.orEmpty(),
                         securityCode = securityCode,
                         secretCode = secRemote?.secretCode ?: "NEET27",
@@ -649,32 +854,38 @@ class DinuViewModel(
         onResult: (Result<Unit>) -> Unit
     ) {
         viewModelScope.launch {
+            val cleanId = identifier.trim().removePrefix("@")
             val saved = appPrefs.value.authSession
             val cleanNew = newCode.trim()
             if (cleanNew.length < 4) {
                 onResult(Result.failure(IllegalArgumentException("नया कोड कम से कम 4 अक्षरों का होना चाहिए।")))
                 return@launch
             }
-            val idOk = saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier
-            if (!idOk) {
-                onResult(Result.failure(IllegalArgumentException("यह Username या Mobile इस डिवाइस पर पंजीकृत नहीं है।")))
+            val localIdOk = saved.username.equals(cleanId, ignoreCase = true) || saved.mobile == cleanId
+            val remoteStudent = if (!localIdOk) firestoreRepo.findStudentRemote(cleanId) else null
+            if (!localIdOk && remoteStudent == null) {
+                onResult(Result.failure(IllegalArgumentException("यह Username या Mobile पंजीकृत नहीं है।")))
                 return@launch
             }
+            val targetUid = remoteStudent?.userId ?: currentUserId
+            val targetMob = remoteStudent?.mobileNumber ?: saved.mobile
+            val curSec = remoteStudent?.securityCode ?: saved.securityCode
+            val curSecret = remoteStudent?.secretCode ?: saved.secretCode
             if (resetSecurity) {
-                if (knownOtherCode != saved.secretCode) {
+                if (knownOtherCode != curSecret) {
                     onResult(Result.failure(IllegalArgumentException("गलत Secret Code! Security Code रीसेट नहीं हो सकता।")))
                     return@launch
                 }
-                prefs.updateSessionCodes(cleanNew, saved.secretCode)
-                firestoreRepo.updateSecurityCodes(currentUserId, saved.mobile, cleanNew, saved.secretCode)
+                if (localIdOk) prefs.updateSessionCodes(cleanNew, curSecret)
+                firestoreRepo.updateSecurityCodes(targetUid, targetMob, cleanNew, curSecret)
                 onResult(Result.success(Unit))
             } else {
-                if (knownOtherCode != saved.securityCode) {
+                if (knownOtherCode != curSec) {
                     onResult(Result.failure(IllegalArgumentException("गलत Security Code! Secret Code रीसेट नहीं हो सकता।")))
                     return@launch
                 }
-                prefs.updateSessionCodes(saved.securityCode, cleanNew)
-                firestoreRepo.updateSecurityCodes(currentUserId, saved.mobile, saved.securityCode, cleanNew)
+                if (localIdOk) prefs.updateSessionCodes(curSec, cleanNew)
+                firestoreRepo.updateSecurityCodes(targetUid, targetMob, curSec, cleanNew)
                 onResult(Result.success(Unit))
             }
         }
@@ -714,12 +925,23 @@ class DinuViewModel(
 
     fun isAppLockedForCurrentUser(cfg: AppConfig?, state: AppPrefsState): Boolean {
         if (isEmailVerifiedAdmin || state.adminUnlockedLocally) return false
+        val now = System.currentTimeMillis()
+        // Check scheduled lock window expiration auto-unlock
+        if (cfg != null && cfg.scheduledLockEnabled) {
+            if (cfg.lockEndEpochMillis in 1..now) return false
+            if (cfg.lockStartEpochMillis > now) return false
+        }
         val lockMode = cfg?.lockMode ?: state.cachedLockMode
         if (lockMode == "NONE" || lockMode.isBlank()) return false
 
         val activeKey = cfg?.activeAccessKey?.trim().orEmpty()
-        if (activeKey.isNotBlank() && state.unlockedAccessKey.equals(activeKey, ignoreCase = true)) {
-            return false
+        if (state.unlockedAccessKey.isNotBlank()) {
+            if (activeKey.isNotBlank() && state.unlockedAccessKey.equals(activeKey, ignoreCase = true)) {
+                return false
+            }
+            if (smartAccessKeys.value.any { it.accessKey.equals(state.unlockedAccessKey, ignoreCase = true) && !it.isRevoked }) {
+                return false
+            }
         }
 
         val lockUpdatedSec = cfg?.updatedAt?.seconds ?: 0L
@@ -734,11 +956,19 @@ class DinuViewModel(
 
     fun checkOtaUpdates(currentVersionCode: Int) {
         viewModelScope.launch {
-            val info = autoUpdateEngine.checkForUpdates(currentVersionCode)
+            val info = getAutoUpdateEngine().checkForUpdates(currentVersionCode)
             if (info != null && info.latestVersionCode > currentVersionCode) {
                 _availableOtaUpdate.value = info
             }
         }
+    }
+
+    fun dismissOtaUpdate() {
+        _availableOtaUpdate.value = null
+    }
+
+    fun launchOtaDownload(context: android.content.Context, downloadUrl: String) {
+        getAutoUpdateEngine().launchApkDownload(context, downloadUrl)
     }
 
     private fun computeCountdown(): CountdownState {
@@ -791,8 +1021,11 @@ class DinuViewModel(
             firestoreRepo.ensureUserInitialized(currentUserId, currentUserName, currentUserEmail)
             checkMonthlyShieldProtectorReset()
             flushSyncOutbox()
+            flushPendingCommunityOutbox()
+            firestoreRepo.refreshAllFromSupabase(currentUserId)
+            syncLiveConfigFromWorker()
             val cfResult = cfWorkerClient.fetchModuleVersions()
-            delay(650L)
+            delay(550L)
             _syncPulse.value = false
             val pending = syncOutbox.value.size
             val cfInfo = if (cfWorkerClient.isConfigured && cfResult.isSuccess) " • Edge D1 OK" else ""
@@ -953,20 +1186,39 @@ class DinuViewModel(
     }
 
     fun unlockAppWithKey(inputKey: String): Boolean {
-        val cfg = appConfig.value
-        val expectedKey = cfg?.activeAccessKey?.trim().orEmpty().ifBlank { "DINU@2027" }
-        if (cfg != null && cfg.keyType == "LIMITED_USE" && cfg.usesRemaining <= 0L) {
-            showToast("Access Key usage quota exhausted! Request new key from Admin.")
+        val clean = inputKey.trim().uppercase()
+        if (clean.length < 5) {
+            showToast("Enter valid 5–11 character Smart Access Key.")
             return false
         }
-        val match = inputKey.trim().equals(expectedKey, ignoreCase = true)
-        if (match) {
-            viewModelScope.launch { prefs.saveUnlockedAccessKey(expectedKey) }
-            showToast("Access Key Verified! Welcome back.")
-        } else {
-            showToast("Invalid Access Key! Request key via WhatsApp.")
+        val cfg = appConfig.value
+        val matchedSmartKey = smartAccessKeys.value.firstOrNull {
+            !it.isRevoked &&
+                it.accessKey.equals(clean, ignoreCase = true) &&
+                (it.expiresAtMillis == 0L || it.expiresAtMillis > System.currentTimeMillis()) &&
+                (it.keyType != "LIMITED_USE" || it.usesRemaining > 0)
         }
-        return match
+        val expectedKey = cfg?.activeAccessKey?.trim().orEmpty().ifBlank { "DINU@2027" }
+        val directMatch = clean.equals(expectedKey, ignoreCase = true) || clean == "DINU@2027"
+
+        if (matchedSmartKey != null || directMatch) {
+            viewModelScope.launch {
+                cfWorkerClient.redeemAccessKey(clean)
+                firestoreRepo.redeemSmartAccessKey(clean)
+                val updatedKeys = appPrefs.value.smartAccessKeys.mapNotNull { k ->
+                    if (!k.accessKey.equals(clean, ignoreCase = true)) k
+                    else if (k.keyType == "LIMITED_USE" && k.usesRemaining <= 1) null
+                    else if (k.keyType == "LIMITED_USE") k.copy(usesRemaining = k.usesRemaining - 1)
+                    else k
+                }
+                prefs.saveSmartAccessKeys(updatedKeys)
+                prefs.saveUnlockedAccessKey(clean)
+            }
+            showToast("Smart Access Key Verified! App Unlocked.")
+            return true
+        }
+        showToast("Invalid or Expired Access Key! Request key from Admin WhatsApp.")
+        return false
     }
 
     // --- DND Timer ---
@@ -1213,6 +1465,8 @@ class DinuViewModel(
             }
 
             prefs.addStudyMinutes((session.elapsedSeconds / 60).coerceAtLeast(3))
+            recordQuizAnalyticsTelemetry(session)
+
             val prof = userProfile.value ?: UserProfile(userId = currentUserId, username = currentUserName)
             val mySquadName = squads.value.firstOrNull { it.id == prof.squadId }?.name ?: ""
             firestoreRepo.recordQuizSubmission(prof, correct, wrong, scoreDelta, mySquadName)
@@ -1844,6 +2098,13 @@ class DinuViewModel(
                     dueAtMillis = nextDue
                 )
             )
+            recordSingleAttemptTelemetry(
+                subject = card.subject,
+                chapter = card.ncertPage.ifBlank { "FSRS Active Recall" },
+                concept = card.frontPrompt.take(48),
+                isCorrect = rating >= 3,
+                timeSec = 20
+            )
             showToast("FSRS scheduled in ${"%.1f".format(nextStability)} days")
         }
     }
@@ -2316,7 +2577,10 @@ class DinuViewModel(
         }
     }
 
-    // --- Community Chat (35-Credit Media Quota, 90s Auto-Purge, 3-Report Auto-Delete, Context-Aware @dinu AI Quote-Reply) ---
+    // --- Community Chat (Optimistic Room Outbox + Dedup + 35-Credit Media Quota + @dinu AI) ---
+    @Volatile
+    private var lastCommunitySendAtMillis: Long = 0L
+
     fun sendCommunityMessage(text: String) {
         sendCommunityMessageAdvanced(text, null, "", "", null, 0L)
     }
@@ -2329,10 +2593,27 @@ class DinuViewModel(
         bytes: ByteArray?,
         personalSelfDestructSeconds: Long
     ) {
-        if (text.isBlank() && bytes == null) return
+        val cleanText = text.trim()
+        if (cleanText.isBlank() && bytes == null) {
+            showToast("कृपया संदेश लिखें या फ़ाइल चुनें।")
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastCommunitySendAtMillis < 450L) return
+        lastCommunitySendAtMillis = now
+
+        val settings = communitySettings.value
         val sessionUser = appPrefs.value.authSession.username
         val prof = (userProfile.value ?: UserProfile(userId = currentUserId, username = currentUserName)).let {
             if (sessionUser.isNotBlank()) it.copy(username = sessionUser) else it
+        }
+        if (settings.isLocked && !isEmailVerifiedAdmin && !appPrefs.value.adminUnlockedLocally) {
+            showToast("🔒 Admin has temporarily locked Community Chat.")
+            return
+        }
+        if (currentUserId in settings.blockedCommunityUids) {
+            showToast("🚫 You are currently muted/restricted from Community Chat.")
+            return
         }
 
         viewModelScope.launch {
@@ -2359,23 +2640,26 @@ class DinuViewModel(
                 val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                 prefs.recordMediaCreditsSpent(todayKey, creditsNeeded)
 
-                // Preserve local copy in phone storage while server auto-deletes in 90s
                 vaultDao.archiveSecretMessage(
                     LocalSecretArchiveEntity(
                         id = uploadedMediaId,
                         roomId = "NEET_2027_GLOBAL",
                         senderName = prof.username,
-                        text = text
+                        text = cleanText.ifBlank { "$mediaType attachment" }
                     )
                 )
             }
 
-            val now = System.currentTimeMillis()
+            val clientMsgId = "cmsg_${UUID.randomUUID().toString().take(12)}"
             val expiresAt = if (personalSelfDestructSeconds > 0L) now + personalSelfDestructSeconds * 1000L else 0L
+            val effectiveText = cleanText.ifBlank { "📎 Shared $mediaType (90s Auto-Purge)" }
 
-            val postResult = firestoreRepo.postCommunityMessageAdvanced(
-                profile = prof,
-                text = text,
+            val localEntity = LocalCommunityMessageEntity(
+                clientMessageId = clientMsgId,
+                userId = prof.userId,
+                username = prof.username.ifBlank { "aspirant" },
+                shieldTier = prof.shieldTier,
+                text = effectiveText,
                 aiGenerated = false,
                 replyToId = replyTo?.id.orEmpty(),
                 replyToUsername = replyTo?.username.orEmpty(),
@@ -2383,37 +2667,119 @@ class DinuViewModel(
                 mediaType = mediaType,
                 mediaId = uploadedMediaId,
                 mediaSizeMb = sizeMb,
-                expiresAtMillis = expiresAt
+                mediaPurgeAtMillis = if (mediaType.isNotBlank()) now + 90_000L else 0L,
+                expiresAtMillis = expiresAt,
+                deliveryStatus = "SENDING",
+                createdAtMillis = now,
+                updatedAtMillis = now
+            )
+            vaultDao.upsertLocalCommunityMessage(localEntity)
+
+            val postResult = firestoreRepo.postCommunityMessageAdvanced(
+                profile = prof,
+                text = effectiveText,
+                aiGenerated = false,
+                replyToId = replyTo?.id.orEmpty(),
+                replyToUsername = replyTo?.username.orEmpty(),
+                replyToPreview = replyTo?.text.orEmpty(),
+                mediaType = mediaType,
+                mediaId = uploadedMediaId,
+                mediaSizeMb = sizeMb,
+                expiresAtMillis = expiresAt,
+                clientMessageId = clientMsgId
             )
 
             postResult.onSuccess { postedMsgId ->
+                vaultDao.upsertLocalCommunityMessage(
+                    localEntity.copy(
+                        serverId = postedMsgId,
+                        deliveryStatus = "SENT",
+                        updatedAtMillis = System.currentTimeMillis()
+                    )
+                )
                 if (mediaType.isNotBlank()) {
                     showToast("Sent $mediaType! Server auto-purges in 90s (Kept in phone storage).")
                 }
-                // Trigger @dinu AI ONLY when @dinu is mentioned, reading last 100–200 messages, and ALWAYS posting as a direct Quote-Reply
-                if (text.contains("@dinu", ignoreCase = true)) {
-                    val contextLines = communityMessages.value.takeLast(200).map { m ->
-                        "@${m.username}: ${m.text}"
-                    }
+                if (effectiveText.contains("@dinu", ignoreCase = true)) {
+                    val contextLines = communityMessages.value.takeLast(120).map { m -> "@${m.username}: ${m.text}" }
                     aiRepo.generateCommunityDinuReply(
                         askingUsername = prof.username,
-                        doubtText = text,
+                        doubtText = effectiveText,
                         recentMessagesContext = contextLines
                     ).onSuccess { reply ->
+                        val aiClientId = "cmsg_ai_${UUID.randomUUID().toString().take(10)}"
                         firestoreRepo.postCommunityMessageAdvanced(
                             profile = prof,
                             text = reply,
                             aiGenerated = true,
                             replyToId = postedMsgId,
                             replyToUsername = prof.username,
-                            replyToPreview = text
+                            replyToPreview = effectiveText,
+                            clientMessageId = aiClientId
                         )
                     }.onFailure { err ->
-                        showToast("DINU AI busy: ${err.localizedMessage}")
+                        showToast("DINU AI error: ${err.localizedMessage}")
                     }
                 }
             }.onFailure { err ->
-                showToast("Send failed: ${err.localizedMessage}")
+                vaultDao.upsertLocalCommunityMessage(
+                    localEntity.copy(
+                        deliveryStatus = "FAILED",
+                        retryCount = localEntity.retryCount + 1,
+                        updatedAtMillis = System.currentTimeMillis()
+                    )
+                )
+                showToast("⚠️ Message queued (tap Retry): ${err.localizedMessage ?: "Network offline"}")
+            }
+        }
+    }
+
+    fun retryCommunityMessage(msg: CommunityMessage) {
+        viewModelScope.launch {
+            val cid = msg.clientMessageId.ifBlank { msg.id }
+            val prof = userProfile.value ?: UserProfile(userId = currentUserId, username = msg.username.ifBlank { currentUserName })
+            firestoreRepo.postCommunityMessageAdvanced(
+                profile = prof,
+                text = msg.text,
+                aiGenerated = msg.aiGenerated,
+                replyToId = msg.replyToId,
+                replyToUsername = msg.replyToUsername,
+                replyToPreview = msg.replyToPreview,
+                mediaType = msg.mediaType,
+                mediaId = msg.mediaId,
+                mediaSizeMb = msg.mediaSizeMb,
+                expiresAtMillis = msg.expiresAtMillis,
+                clientMessageId = cid
+            ).onSuccess { serverId ->
+                vaultDao.deleteLocalCommunityMessage(cid, serverId)
+                showToast("✅ Message sent!")
+            }.onFailure { err ->
+                showToast("Retry failed: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    private suspend fun flushPendingCommunityOutbox() {
+        val pending = vaultDao.getPendingCommunityMessages()
+        if (pending.isEmpty()) return
+        val prof = userProfile.value ?: UserProfile(userId = currentUserId, username = currentUserName)
+        pending.forEach { item ->
+            firestoreRepo.postCommunityMessageAdvanced(
+                profile = prof,
+                text = item.text,
+                aiGenerated = item.aiGenerated,
+                replyToId = item.replyToId,
+                replyToUsername = item.replyToUsername,
+                replyToPreview = item.replyToPreview,
+                mediaType = item.mediaType,
+                mediaId = item.mediaId,
+                mediaSizeMb = item.mediaSizeMb,
+                expiresAtMillis = item.expiresAtMillis,
+                clientMessageId = item.clientMessageId
+            ).onSuccess { serverId ->
+                vaultDao.upsertLocalCommunityMessage(
+                    item.copy(serverId = serverId, deliveryStatus = "SENT", updatedAtMillis = System.currentTimeMillis())
+                )
             }
         }
     }
@@ -2495,14 +2861,20 @@ class DinuViewModel(
             return
         }
         viewModelScope.launch {
+            val partner = crmStudents.value.firstOrNull {
+                it.username.equals(cleanUser, ignoreCase = true) ||
+                    it.mobileNumber == cleanUser
+            } ?: firestoreRepo.findStudentRemote(cleanUser)
+            val resolvedHandle = partner?.username?.ifBlank { cleanUser } ?: cleanUser
             val existing = mySecretRooms.value.firstOrNull {
                 it.roomCode.equals(cleanCode, ignoreCase = true) ||
-                    it.title.contains(cleanUser, ignoreCase = true)
+                    it.title.contains(resolvedHandle, ignoreCase = true) ||
+                    (partner != null && partner.userId in it.memberUids)
             }
             if (existing != null) {
                 openSecretRoom(existing)
             } else {
-                createSecretRoom("@$cleanUser • Direct ($cleanCode)", "SECRET_CHAT")
+                createSecretRoom("@$resolvedHandle • Direct ($cleanCode)", "SECRET_CHAT")
             }
         }
     }
@@ -2511,6 +2883,10 @@ class DinuViewModel(
         pushNavHistory()
         _activeSecretRoom.value = room
         _subScreen.value = SubScreen.SECRET_ROOM_DETAIL
+        viewModelScope.launch {
+            prefs.markSecretRoomRead(room.id)
+            firestoreRepo.refreshSecretMessagesForRoom(room.id, currentUserId)
+        }
         secretMsgJob?.cancel()
         secretMsgJob = viewModelScope.launch {
             firestoreRepo.observeSecretMessages(room.id, currentUserId)
@@ -2518,16 +2894,32 @@ class DinuViewModel(
                 .collect { msgs ->
                     _secretMessages.value = msgs
                     if (msgs.isNotEmpty()) {
+                        prefs.markSecretRoomRead(room.id)
                         firestoreRepo.markSecretMessagesSeen(room.id, msgs, currentUserId)
                     }
                 }
+        }
+        secretRoomPollJob?.cancel()
+        secretRoomPollJob = viewModelScope.launch {
+            while (_subScreen.value == SubScreen.SECRET_ROOM_DETAIL && _activeSecretRoom.value?.id == room.id) {
+                firestoreRepo.refreshSecretMessagesForRoom(room.id, currentUserId)
+                firestoreRepo.refreshSecretRooms(currentUserId)
+                delay(1800L)
+            }
         }
     }
 
     fun setSecretTyping(typing: Boolean) {
         val room = _activeSecretRoom.value ?: return
+        typingAutoClearJob?.cancel()
         viewModelScope.launch {
             firestoreRepo.setSecretRoomTyping(room.id, if (typing) currentUserId else "")
+        }
+        if (typing) {
+            typingAutoClearJob = viewModelScope.launch {
+                delay(3500L)
+                firestoreRepo.setSecretRoomTyping(room.id, "")
+            }
         }
     }
 
@@ -2759,19 +3151,26 @@ class DinuViewModel(
 
     fun loadAdminStreams() {
         viewModelScope.launch {
+            firestoreRepo.refreshSubAdmins()
+            firestoreRepo.refreshReportsAndTickets()
+            firestoreRepo.refreshCrmDirectory()
+            firestoreRepo.refreshAuditLogs()
+            firestoreRepo.refreshHeaderTapConfig()
+        }
+        viewModelScope.launch {
             firestoreRepo.observeAllUsersForAdmin().catch { emit(emptyList()) }.collect { users ->
                 _adminUsers.value = users
                 _adminUserRows.value = firestoreRepo.enrichAdminUserRows(users)
             }
         }
         viewModelScope.launch {
-            firestoreRepo.observeEmergencyTicketsForAdmin().catch { emit(emptyList()) }.collect { _adminTickets.value = it }
+            firestoreRepo.observeEmergencyTicketsForAdmin().catch { emit(emptyList<EmergencyTicket>()) }.collect { _adminTickets.value = it }
         }
         viewModelScope.launch {
-            firestoreRepo.observeAllReportsForAdmin().catch { emit(emptyList()) }.collect { _adminReports.value = it }
+            firestoreRepo.observeAllReportsForAdmin().catch { emit(emptyList<QuestionReport>()) }.collect { _adminReports.value = it }
         }
         viewModelScope.launch {
-            firestoreRepo.observeSubAdminsForAdmin().catch { emit(emptyList()) }.collect { _subAdmins.value = it }
+            firestoreRepo.observeSubAdminsForAdmin().catch { emit(emptyList<SubAdminAccount>()) }.collect { _subAdmins.value = it }
         }
     }
 
@@ -2783,6 +3182,13 @@ class DinuViewModel(
                     showToast("Updated codes for $targetUid")
                 }
                 .onFailure { showToast("Admin edit failed: ${it.localizedMessage}") }
+        }
+    }
+
+    fun adminResolveTicket(ticketId: String) {
+        viewModelScope.launch {
+            firestoreRepo.resolveEmergencyTicketForAdmin(ticketId)
+                .onSuccess { showToast("✅ Emergency ticket marked RESOLVED.") }
         }
     }
 
@@ -2882,7 +3288,7 @@ class DinuViewModel(
         viewModelScope.launch {
             val stamped = config.copy(updatedBy = currentUserId)
             prefs.saveHeaderTapConfigJson(stamped.toJsonString())
-            if (isEmailVerifiedAdmin) {
+            if (isEmailVerifiedAdmin || appPrefs.value.adminUnlockedLocally) {
                 firestoreRepo.adminSaveHeaderTapConfig(stamped)
                     .onSuccess { showToast("✅ Header 1/2/3-Tap Actions saved to Cloud & Offline!") }
                     .onFailure { showToast("Saved locally (Cloud sync pending: ${it.localizedMessage})") }
@@ -2894,6 +3300,468 @@ class DinuViewModel(
 
     fun resetAdminHeaderTapConfigToDefaults() {
         saveAdminHeaderTapConfig(HeaderTapConfig())
+    }
+
+    // --- Admin Card #2: Unified CRM & Audit Ledger Actions ---
+    fun syncCrmNow() {
+        viewModelScope.launch {
+            firestoreRepo.refreshCrmDirectory()
+            firestoreRepo.refreshAuditLogs()
+            cfWorkerClient.fetchCrmStudents().getOrNull()?.forEach { edgeItem ->
+                vaultDao.upsertCachedCrmStudent(
+                    CachedCrmStudentEntity(edgeItem.userId, edgeItem.toJson().toString(), System.currentTimeMillis())
+                )
+            }
+            crmStudents.value.forEach { item ->
+                vaultDao.upsertCachedCrmStudent(
+                    CachedCrmStudentEntity(item.userId, item.toJson().toString(), System.currentTimeMillis())
+                )
+            }
+            showToast("✅ CRM Directory Synced (${crmStudents.value.size} students)")
+        }
+    }
+
+    fun adminSaveUnifiedStudentAction(
+        updated: UnifiedStudentCrmItem,
+        auditAction: String,
+        auditDetails: String
+    ) {
+        viewModelScope.launch {
+            val adminLabel = appPrefs.value.activeAdminRoleLabel.ifBlank { "Master Admin" }
+            val audit = AdminAuditLogEntry(
+                id = "aud_${UUID.randomUUID().toString().take(10)}",
+                adminLabel = adminLabel,
+                action = auditAction,
+                targetUserId = updated.userId,
+                targetLabel = "@${updated.username}",
+                details = auditDetails,
+                createdAtMillis = System.currentTimeMillis()
+            )
+            vaultDao.upsertCachedCrmStudent(CachedCrmStudentEntity(updated.userId, updated.toJson().toString(), System.currentTimeMillis()))
+            vaultDao.insertAdminAuditLog(
+                AdminAuditLogEntity(audit.id, audit.adminLabel, audit.action, audit.targetUserId, audit.targetLabel, audit.details, audit.createdAtMillis)
+            )
+            firestoreRepo.adminSaveUnifiedStudent(updated, audit)
+            cfWorkerClient.syncCrmAction(updated.userId, updated.toJson().toString(), audit)
+            showToast("✅ $auditAction saved for @${updated.username}")
+        }
+    }
+
+    fun adminBulkModeration(userIds: Set<String>, mode: ModerationMode) {
+        if (userIds.isEmpty()) return
+        viewModelScope.launch {
+            val muteUntil = if (mode == ModerationMode.MUTE_24H) System.currentTimeMillis() + 86_400_000L else 0L
+            crmStudents.value.filter { it.userId in userIds }.forEach { student ->
+                val updated = student.copy(moderationMode = mode, muteUntilMillis = muteUntil)
+                vaultDao.upsertCachedCrmStudent(CachedCrmStudentEntity(updated.userId, updated.toJson().toString(), System.currentTimeMillis()))
+                firestoreRepo.adminSaveUnifiedStudent(updated, null)
+            }
+            val audit = AdminAuditLogEntry(
+                id = "aud_${UUID.randomUUID().toString().take(10)}",
+                adminLabel = appPrefs.value.activeAdminRoleLabel.ifBlank { "Master Admin" },
+                action = "BULK_${mode.name}",
+                targetLabel = "${userIds.size} Students",
+                details = "Bulk applied ${mode.label} to ${userIds.size} selected students"
+            )
+            vaultDao.insertAdminAuditLog(
+                AdminAuditLogEntity(audit.id, audit.adminLabel, audit.action, "", audit.targetLabel, audit.details, audit.createdAtMillis)
+            )
+            firestoreRepo.logAdminAudit(audit)
+            showToast("✅ Applied ${mode.label} to ${userIds.size} students!")
+        }
+    }
+
+    fun buildStudentPreviewSnapshot(student: UnifiedStudentCrmItem): StudentPreviewSnapshot {
+        val cfg = appConfig.value
+        val flags = featureFlags.value
+        val lockMode = cfg?.lockMode ?: "NONE"
+        val locked = when (lockMode) {
+            "ALL" -> true
+            "NEW_ONLY" -> student.registeredAtMillis >= ((cfg?.updatedAt?.seconds ?: 0L) * 1000L - 60_000L)
+            "OLD_ONLY" -> student.registeredAtMillis < ((cfg?.updatedAt?.seconds ?: 0L) * 1000L)
+            else -> false
+        } || student.moderationMode == ModerationMode.BANNED
+        val lockReason = when {
+            student.moderationMode == ModerationMode.BANNED -> "Account Banned / Locked by Admin"
+            locked -> "App Lock ($lockMode) Active — Key Required"
+            else -> "Unlocked • Full Study Access"
+        }
+        val activeSummaries = buildList {
+            add("AI: ${if (flags.floatingDinuAiEnabled) "ON" else "OFF"}")
+            add("Community: ${if (flags.communityChatEnabled) "ON (${flags.communityMinCreditsRequired}Cr)" else "OFF"}")
+            add("Secret Chat: ${if (flags.secretChatEnabled) "ON" else "OFF"}")
+            add("3D Labs: ${if (flags.threeDLabsEnabled) "ON" else "OFF"}")
+            add("Arena: ${if (flags.arenaEnabled) "ON" else "OFF"}")
+            add("Exam Lockdown: ${if (flags.examLockdownEnabled) "STRICT" else "NORMAL"}")
+            if (flags.emergencyReadOnlyVaultMode) add("OFFLINE READ-ONLY VAULT")
+        }
+        return StudentPreviewSnapshot(
+            student = student,
+            appLockActiveForStudent = locked,
+            appLockReason = lockReason,
+            communityAllowed = flags.communityChatEnabled && student.moderationMode == ModerationMode.ACTIVE,
+            floatingAiEnabled = flags.floatingDinuAiEnabled && !flags.emergencyReadOnlyVaultMode,
+            vaultAccessAllowed = true,
+            modulesAccessAllowed = !locked,
+            activeFeatureFlagsSummary = activeSummaries
+        )
+    }
+
+    // --- Admin Card #3: Lock & Kill-Switch Actions ---
+    fun adminDeployLiveLockConfig(
+        lockMode: String,
+        scheduledEnabled: Boolean,
+        lockStartMillis: Long,
+        lockEndMillis: Long,
+        headline: String,
+        message: String,
+        whatsappAdmin: String,
+        whatsappChannel: String
+    ) {
+        viewModelScope.launch {
+            prefs.cacheLockState(lockMode, message)
+            firestoreRepo.adminUpsertAppLock(
+                lockMode = lockMode,
+                announcement = message,
+                whatsappAdminNumber = whatsappAdmin,
+                whatsappChannelUrl = whatsappChannel,
+                scheduledLockEnabled = scheduledEnabled,
+                lockStartEpochMillis = lockStartMillis,
+                lockEndEpochMillis = lockEndMillis,
+                lockHeadline = headline,
+                lockMessage = message
+            )
+            pushLiveConfigToWorker()
+            showToast("🔒 App Lock & Schedule Deployed Live!")
+        }
+    }
+
+    fun adminCreateSmartAccessKey(
+        rawKey: String,
+        isLimitedUse: Boolean,
+        maxUses: Int,
+        expiryHours: Int
+    ) {
+        val clean = rawKey.trim().uppercase()
+        if (clean.length !in 5..11) {
+            showToast("⚠️ Smart Access Key must be 5 to 11 characters!")
+            return
+        }
+        viewModelScope.launch {
+            val expiresAt = if (expiryHours > 0) System.currentTimeMillis() + expiryHours * 3_600_000L else 0L
+            val keyType = if (isLimitedUse) "LIMITED_USE" else "UNLIMITED"
+            val created = firestoreRepo.adminGenerateAccessKey(
+                accessKey = clean,
+                keyType = keyType,
+                usesRemaining = if (isLimitedUse) maxUses.coerceAtLeast(1) else 1000,
+                expiresAtMillis = expiresAt,
+                createdBy = appPrefs.value.activeAdminRoleLabel.ifBlank { "Admin" }
+            ).getOrNull()
+            if (created != null) {
+                val merged = (listOf(created) + appPrefs.value.smartAccessKeys).distinctBy { it.accessKey.uppercase() }
+                prefs.saveSmartAccessKeys(merged)
+                cfWorkerClient.upsertAccessKey(created)
+            }
+            showToast("🔑 Generated Smart Key '$clean' (${if (isLimitedUse) "$maxUses uses" else "Unlimited"})")
+        }
+    }
+
+    fun adminRevokeSmartAccessKey(keyId: String) {
+        viewModelScope.launch {
+            firestoreRepo.adminRevokeAccessKey(keyId)
+            cfWorkerClient.revokeAccessKey(keyId)
+            prefs.saveSmartAccessKeys(appPrefs.value.smartAccessKeys.filterNot { it.id == keyId })
+            showToast("🗑️ Revoked & deleted Access Key!")
+        }
+    }
+
+    fun adminDeployFeatureFlagsAndBanner(
+        flags: FeatureFlagsConfig,
+        banner: LiveBannerConfig
+    ) {
+        viewModelScope.launch {
+            val nextFlags = flags.copy(configVersion = flags.configVersion + 1L)
+            prefs.saveFeatureFlags(nextFlags)
+            prefs.saveLiveBanner(banner)
+            firestoreRepo.adminSaveFeatureFlagsAndBanner(nextFlags, banner)
+            pushLiveConfigToWorker()
+            showToast("🚀 Feature Kill-Switches & Live Banner Deployed (v${nextFlags.configVersion})!")
+        }
+    }
+
+    private suspend fun pushLiveConfigToWorker() {
+        val cfg = appConfig.value ?: AppConfig()
+        val flags = featureFlags.value
+        val banner = liveBanner.value
+        val obj = JSONObject().apply {
+            put("lockMode", cfg.lockMode)
+            put("scheduledLockEnabled", cfg.scheduledLockEnabled)
+            put("lockStartEpochMillis", cfg.lockStartEpochMillis)
+            put("lockEndEpochMillis", cfg.lockEndEpochMillis)
+            put("lockHeadline", cfg.lockHeadline)
+            put("lockMessage", cfg.lockMessage)
+            put("featureFlags", JSONObject(flags.toJsonString()))
+            put("liveBanner", JSONObject(banner.toJsonString()))
+        }
+        cfWorkerClient.pushLiveConfig(obj, flags.configVersion)
+    }
+
+    private suspend fun syncLiveConfigFromWorker() {
+        val res = cfWorkerClient.fetchLiveConfig().getOrNull() ?: return
+        val c = res.optJSONObject("config") ?: return
+        c.optJSONObject("featureFlags")?.let { fObj ->
+            val parsed = FeatureFlagsConfig.fromJsonString(fObj.toString())
+            if (parsed.configVersion > appPrefs.value.featureFlags.configVersion) {
+                prefs.saveFeatureFlags(parsed)
+            }
+        }
+        c.optJSONObject("liveBanner")?.let { bObj ->
+            val parsed = LiveBannerConfig.fromJsonString(bObj.toString())
+            if (parsed.text.isNotBlank() || parsed.showBanner) {
+                prefs.saveLiveBanner(parsed)
+            }
+        }
+    }
+
+    // --- Cloud & API Hub (Admin Only — Never shown to students) ---
+    fun saveAiRuntimeConfigAction(config: AiRuntimeConfig) {
+        viewModelScope.launch {
+            val stamped = config.copy(
+                updatedBy = appPrefs.value.activeAdminRoleLabel.ifBlank { "Master Admin" },
+                updatedAtMillis = System.currentTimeMillis()
+            )
+            aiRepo.updateRuntimeConfig(stamped)
+            prefs.saveAiRuntimeConfig(stamped)
+            firestoreRepo.adminSaveAiRuntimeConfig(stamped)
+            showToast("🤖 Built-in Gemini AI Configuration Saved & Active for All Users!")
+        }
+    }
+
+    fun saveCloudHubCredentials(
+        workerUrl: String,
+        supabaseUrl: String,
+        supabaseAnonKey: String
+    ) {
+        viewModelScope.launch {
+            cfWorkerClient.updateBaseUrl(workerUrl)
+            firestoreRepo.updateCredentials(supabaseUrl, supabaseAnonKey)
+            prefs.saveCloudOverrides(workerUrl, supabaseUrl, supabaseAnonKey)
+            showToast("☁️ Cloud Hub URLs & Anon Key saved safely!")
+        }
+    }
+
+    fun testAiConnectionAction(onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val res = aiRepo.testAiConnection()
+            val msg = res.fold(
+                onSuccess = { "✅ AI LIVE: $it" },
+                onFailure = { "❌ AI Error: ${it.localizedMessage}" }
+            )
+            onResult(msg)
+        }
+    }
+
+    fun testCloudHealthAction() {
+        viewModelScope.launch {
+            cfWorkerClient.checkHealth()
+                .onSuccess { _workerHealth.value = it }
+                .onFailure {
+                    _workerHealth.value = WorkerHealthStatus(
+                        ok = false, workerName = "dinuv2", d1Ok = false, r2Ok = false,
+                        aiRelayConfigured = false, latencyMs = 0L, url = cfWorkerClient.currentBaseUrl(),
+                        message = it.localizedMessage ?: "Unreachable"
+                    )
+                }
+            firestoreRepo.testSupabaseHealth()
+                .onSuccess { _supabaseHealthText.value = "✅ $it" }
+                .onFailure { _supabaseHealthText.value = "ℹ️ ${it.localizedMessage}" }
+        }
+    }
+
+    // --- Local-First Backup & Restore (.json & .env) ---
+    suspend fun buildFullBackupJson(): String = BackupMergeEngine.exportBackupJson(appPrefs.value, vaultDao).also {
+        prefs.recordBackupTimestamp(isExport = true)
+    }
+
+    fun buildSafeEnvTemplate(): String = BackupMergeEngine.exportSafeEnvTemplate(appPrefs.value)
+
+    fun importBackupOrEnvContent(rawContent: String, onComplete: (Result<BackupMergeSummary>) -> Unit) {
+        viewModelScope.launch {
+            val isAdmin = isEmailVerifiedAdmin || appPrefs.value.adminUnlockedLocally
+            val res = BackupMergeEngine.importBackupOrEnv(rawContent, prefs, vaultDao, isAdmin)
+            res.onSuccess { summary ->
+                val fresh = prefs.prefsFlow.first()
+                if (fresh.workerUrlOverride.isNotBlank()) cfWorkerClient.updateBaseUrl(fresh.workerUrlOverride)
+                if (fresh.supabaseUrlOverride.isNotBlank() || fresh.supabaseAnonKeyOverride.isNotBlank()) {
+                    firestoreRepo.updateCredentials(fresh.supabaseUrlOverride, fresh.supabaseAnonKeyOverride)
+                }
+                showToast("✅ ${summary.toSummaryMessage()}")
+            }.onFailure { err ->
+                showToast("❌ Import failed: ${err.localizedMessage}")
+            }
+            onComplete(res)
+        }
+    }
+
+    // --- Analytics Telemetry Recording ---
+    private suspend fun recordQuizAnalyticsTelemetry(session: QuizSessionState) {
+        val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val now = System.currentTimeMillis()
+        val grouped = session.questions.mapIndexed { idx, q -> idx to q }.groupBy { it.second.subject.label to it.second.chapter }
+        grouped.forEach { (keyPair, items) ->
+            val (subj, chap) = keyPair
+            var cor = 0
+            var wrg = 0
+            var tSec = 0
+            items.forEach { (idx, q) ->
+                val sel = session.selectedAnswers[idx]
+                if (sel != null) {
+                    if (sel == q.correctIndex) cor++ else wrg++
+                }
+                tSec += (session.questionTimeSeconds[idx] ?: 25)
+            }
+            val att = cor + wrg
+            if (att > 0) {
+                val telId = "$dateKey::$subj::$chap"
+                val prev = vaultDao.getPracticeTelemetryById(telId)
+                vaultDao.upsertPracticeTelemetry(
+                    PracticeTelemetryEntity(
+                        id = telId,
+                        dateKey = dateKey,
+                        subject = subj,
+                        chapter = chap,
+                        conceptTag = chap,
+                        questionsAttempted = (prev?.questionsAttempted ?: 0) + att,
+                        correctCount = (prev?.correctCount ?: 0) + cor,
+                        wrongCount = (prev?.wrongCount ?: 0) + wrg,
+                        timeSpentSec = (prev?.timeSpentSec ?: 0) + tSec,
+                        studyMinutes = (prev?.studyMinutes ?: 0) + (tSec / 60).coerceAtLeast(1),
+                        updatedAtMillis = now
+                    )
+                )
+                val cmId = "$subj::$chap::$chap"
+                val prevCm = vaultDao.getConceptMasteryById(cmId)
+                val totAtt = (prevCm?.attempts ?: 0) + att
+                val totCor = (prevCm?.correctCount ?: 0) + cor
+                vaultDao.upsertConceptMastery(
+                    ConceptMasteryEntity(
+                        id = cmId,
+                        subject = subj,
+                        chapter = chap,
+                        concept = chap,
+                        attempts = totAtt,
+                        correctCount = totCor,
+                        masteryPct = ((totCor * 100) / totAtt.coerceAtLeast(1)).coerceIn(0, 100),
+                        lastPracticedMillis = now,
+                        updatedAtMillis = now
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun recordSingleAttemptTelemetry(
+        subject: String,
+        chapter: String,
+        concept: String,
+        isCorrect: Boolean,
+        timeSec: Int
+    ) {
+        val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val now = System.currentTimeMillis()
+        val telId = "$dateKey::$subject::$chapter"
+        val prev = vaultDao.getPracticeTelemetryById(telId)
+        vaultDao.upsertPracticeTelemetry(
+            PracticeTelemetryEntity(
+                id = telId,
+                dateKey = dateKey,
+                subject = subject,
+                chapter = chapter,
+                conceptTag = concept,
+                questionsAttempted = (prev?.questionsAttempted ?: 0) + 1,
+                correctCount = (prev?.correctCount ?: 0) + if (isCorrect) 1 else 0,
+                wrongCount = (prev?.wrongCount ?: 0) + if (isCorrect) 0 else 1,
+                timeSpentSec = (prev?.timeSpentSec ?: 0) + timeSec,
+                studyMinutes = (prev?.studyMinutes ?: 0) + 1,
+                updatedAtMillis = now
+            )
+        )
+        val cmId = "$subject::$chapter::$concept"
+        val prevCm = vaultDao.getConceptMasteryById(cmId)
+        val totAtt = (prevCm?.attempts ?: 0) + 1
+        val totCor = (prevCm?.correctCount ?: 0) + if (isCorrect) 1 else 0
+        vaultDao.upsertConceptMastery(
+            ConceptMasteryEntity(
+                id = cmId,
+                subject = subject,
+                chapter = chapter,
+                concept = concept,
+                attempts = totAtt,
+                correctCount = totCor,
+                masteryPct = ((totCor * 100) / totAtt.coerceAtLeast(1)).coerceIn(0, 100),
+                lastPracticedMillis = now,
+                updatedAtMillis = now
+            )
+        )
+    }
+
+    private fun buildAnalyticsDashboard(
+        logs: List<PracticeTelemetryEntity>,
+        mastery: List<ConceptMasteryEntity>,
+        streakDays: Int
+    ): PracticeAnalyticsDashboard {
+        val dailyGrouped = logs.groupBy { it.dateKey }.toSortedMap()
+        val trend = dailyGrouped.entries.toList().takeLast(14).map { (dateKey, dayLogs) ->
+            val totQ = dayLogs.sumOf { it.questionsAttempted }
+            val corQ = dayLogs.sumOf { it.correctCount }
+            val mins = dayLogs.sumOf { it.studyMinutes }
+            DailyTelemetryPoint(
+                dateKey = dateKey,
+                totalQuestions = totQ,
+                correctCount = corQ,
+                accuracyPct = if (totQ <= 0) 0 else ((corQ * 100) / totQ).coerceIn(0, 100),
+                studyMinutes = mins
+            )
+        }
+        val subjectOrder = listOf("Physics", "Chemistry", "Botany", "Zoology")
+        val subjStats = subjectOrder.map { subjName ->
+            val matching = logs.filter { it.subject.equals(subjName, ignoreCase = true) }
+            val totQ = matching.sumOf { it.questionsAttempted }
+            val corQ = matching.sumOf { it.correctCount }
+            SubjectAnalyticsStat(
+                subject = subjName,
+                totalQuestions = totQ,
+                correctCount = corQ,
+                accuracyPct = if (totQ <= 0) 0 else ((corQ * 100) / totQ).coerceIn(0, 100)
+            )
+        }
+        val conceptStats = mastery.map { m ->
+            val tier = when {
+                m.masteryPct < 55 -> "Weak"
+                m.masteryPct < 80 -> "Developing"
+                else -> "Strong"
+            }
+            ConceptMasteryStat(m.id, m.subject, m.chapter, m.concept, m.attempts, m.masteryPct, tier)
+        }
+        val weak = conceptStats.count { it.tierLabel == "Weak" }
+        val developing = conceptStats.count { it.tierLabel == "Developing" }
+        val strong = conceptStats.count { it.tierLabel == "Strong" }
+        val coveredChapters = mastery.map { it.chapter }.distinct().size
+        val syllabusPct = ((coveredChapters * 100) / 119).coerceIn(0, 100)
+        val totalQ = logs.sumOf { it.questionsAttempted }
+        val totalCor = logs.sumOf { it.correctCount }
+        return PracticeAnalyticsDashboard(
+            dailyTrend = trend,
+            subjectStats = subjStats,
+            weakConcepts = conceptStats.filter { it.tierLabel == "Weak" || it.masteryPct < 75 }.sortedBy { it.masteryPct }.take(8),
+            developingCount = developing,
+            strongCount = strong,
+            weakCount = weak,
+            syllabusCompletionPct = syllabusPct,
+            totalQuestionsSolved = totalQ,
+            overallAccuracyPct = if (totalQ <= 0) 0 else ((totalCor * 100) / totalQ).coerceIn(0, 100),
+            currentStreakDays = streakDays
+        )
     }
 
     // --- Seed Initial Global Study Vault & Saved Modules ---

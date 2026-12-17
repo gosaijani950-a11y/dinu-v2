@@ -80,3 +80,43 @@ CREATE TABLE IF NOT EXISTS user_bounties (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bounties_user ON user_bounties(user_id);
+
+-- Live App Lock, Feature Kill-Switches, Banner & AI Runtime Edge Config
+CREATE TABLE IF NOT EXISTS live_config (
+  id TEXT PRIMARY KEY,
+  config_json TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
+
+-- Edge Smart Access Keys Mirror (5-11 Chars with atomic burn support)
+CREATE TABLE IF NOT EXISTS access_keys (
+  id TEXT PRIMARY KEY,
+  access_key TEXT NOT NULL UNIQUE,
+  key_type TEXT NOT NULL DEFAULT 'UNLIMITED',
+  uses_remaining INTEGER NOT NULL DEFAULT 1,
+  max_uses INTEGER NOT NULL DEFAULT 1,
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  created_by TEXT NOT NULL DEFAULT 'Admin',
+  is_revoked INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+-- Edge Admin Audit Ledger
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+  id TEXT PRIMARY KEY,
+  admin_label TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_user_id TEXT NOT NULL DEFAULT '',
+  target_label TEXT NOT NULL DEFAULT '',
+  details TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+
+-- Edge Student CRM Mirror
+CREATE TABLE IF NOT EXISTS crm_students (
+  user_id TEXT PRIMARY KEY,
+  payload_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+

@@ -84,16 +84,20 @@ fun UniversalVaultButton(
             .then(
                 if (isInVault) {
                     Modifier.drawBehind {
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    EmeraldRank.copy(alpha = glowAlpha * 0.65f),
-                                    CyanSpark.copy(alpha = glowAlpha * 0.30f),
-                                    Color.Transparent
-                                )
-                            ),
-                            radius = size.maxDimension * 0.72f
-                        )
+                        val r = (size.maxDimension * 0.72f).coerceAtLeast(1f)
+                        if (size.maxDimension > 0f) {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        EmeraldRank.copy(alpha = glowAlpha * 0.65f),
+                                        CyanSpark.copy(alpha = glowAlpha * 0.30f),
+                                        Color.Transparent
+                                    ),
+                                    radius = r
+                                ),
+                                radius = r
+                            )
+                        }
                     }
                 } else {
                     Modifier

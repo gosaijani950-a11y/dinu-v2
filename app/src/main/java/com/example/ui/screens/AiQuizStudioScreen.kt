@@ -140,7 +140,8 @@ fun AiQuizStudioScreen(
     onPracticeVaultFolder: (StudyFolderEntity) -> Unit,
     onRenameVaultFolder: (String, String) -> Unit,
     onDeleteVaultFolder: (String) -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    isEmbedded: Boolean = false
 ) {
     val context = LocalContext.current
     var activeTab by remember { mutableIntStateOf(0) } // 0 = Generator, 1 = Live Quizzes, 2 = Vaults
@@ -243,53 +244,55 @@ fun AiQuizStudioScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Top Studio Bar
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 3.dp,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.size(40.dp).testTag("studio_back_button")
+        if (!isEmbedded) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 3.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "AI Quiz & Publishing Studio",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "Easy → Ultra (AIR-1) • NCERT Line-by-Line & Concept Basis • Auto-Saved",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2
-                        )
-                    }
-                    Surface(
-                        color = (if (isAdmin) GoldShield else EmeraldRank).copy(alpha = 0.18f),
-                        shape = RoundedCornerShape(50)
-                    ) {
-                        Text(
-                            text = if (isAdmin) "Admin Cloud Sync" else "100% Local Vault Sync",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = if (isAdmin) GoldShield else EmeraldRank,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.size(36.dp).testTag("studio_close_button")
-                    ) {
-                        Icon(Icons.Filled.Close, contentDescription = "Close Studio")
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.size(40.dp).testTag("studio_back_button")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "AI Quiz & Publishing Studio",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Easy → Ultra (AIR-1) • NCERT Line-by-Line & Concept Basis • Auto-Saved",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2
+                            )
+                        }
+                        Surface(
+                            color = (if (isAdmin) GoldShield else EmeraldRank).copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text(
+                                text = if (isAdmin) "Admin Cloud Sync" else "100% Local Vault Sync",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (isAdmin) GoldShield else EmeraldRank,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.size(36.dp).testTag("studio_close_button")
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = "Close Studio")
+                        }
                     }
                 }
             }

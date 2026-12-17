@@ -29,18 +29,24 @@ import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.HistoryEdu
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.OndemandVideo
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.SelfImprovement
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.ViewInAr
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.Button
@@ -75,6 +81,14 @@ import com.example.data.model.NeetSubject
 import com.example.data.model.SubScreen
 import com.example.data.model.UserProfile
 import com.example.data.seed.NeetQuestionBank
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.runtime.rememberCoroutineScope
+import com.example.data.model.ConceptMasteryStat
+import com.example.data.model.PracticeAnalyticsDashboard
+import com.example.ui.components.AnalyticsHubSection
+import com.example.ui.theme.CyanSpark
+import kotlinx.coroutines.launch
 import com.example.ui.theme.BiologyEmerald
 import com.example.ui.theme.ChemistryAmber
 import com.example.ui.theme.CobaltAccent
@@ -90,6 +104,9 @@ fun HomeScreen(
     prefs: AppPrefsState,
     isAdmin: Boolean,
     dndRemainingSeconds: Int,
+    whatsappChannelUrl: String = "https://whatsapp.com/channel/",
+    analyticsDashboard: PracticeAnalyticsDashboard = PracticeAnalyticsDashboard(),
+    onDrillWeakConcept: (ConceptMasteryStat) -> Unit = {},
     onOpenDndModal: () -> Unit,
     onStartRelaxBoost: () -> Unit,
     onStartRapidMock: () -> Unit,
@@ -99,9 +116,12 @@ fun HomeScreen(
     onOpenReportModal: () -> Unit
 ) {
     val context = LocalContext.current
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val dailyPct = ((prefs.dailyStudyMinutes * 100f) / prefs.dailyTargetMinutes.coerceAtLeast(1)).toInt().coerceIn(0, 100)
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -388,6 +408,29 @@ fun HomeScreen(
                 SuiteShortcutPill("Live OMR (+4/-1)", Icons.Filled.GridView, EmeraldRank) {
                     onOpenLiveOmr()
                 }
+                SuiteShortcutPill("3D Library", Icons.Filled.ViewInAr, CyanSpark) {
+                    onOpenSubScreen(SubScreen.THREE_D_LIBRARY, null, null)
+                }
+                SuiteShortcutPill("Snap-to-Clone", Icons.Filled.CameraAlt, GoldShield) {
+                    onOpenSubScreen(SubScreen.SNAP_TO_CLONE, null, null)
+                }
+                SuiteShortcutPill("NCERT Decoder", Icons.Filled.MenuBook, PhysicsBlue) {
+                    onOpenSubScreen(SubScreen.NCERT_DECODER, null, null)
+                }
+                SuiteShortcutPill("Organic Lab", Icons.Filled.Science, ChemistryAmber) {
+                    onOpenSubScreen(SubScreen.ORGANIC_LAB, null, null)
+                }
+                SuiteShortcutPill("Concept Web", Icons.Filled.Hub, VioletAi) {
+                    onOpenSubScreen(SubScreen.CONCEPT_WEB, null, null)
+                }
+                SuiteShortcutPill("Voice Revision", Icons.Filled.VolumeUp, EmeraldRank) {
+                    onOpenSubScreen(SubScreen.VOICE_REVISION, null, null)
+                }
+                if (isAdmin) {
+                    SuiteShortcutPill("Upload Studio", Icons.Filled.CloudUpload, GoldShield) {
+                        onOpenSubScreen(SubScreen.AI_UPLOAD_STUDIO, null, null)
+                    }
+                }
             }
         }
 
@@ -461,17 +504,42 @@ fun HomeScreen(
                     LibraryTile("Study Vault", Icons.Filled.Description, PhysicsBlue, Modifier.weight(1f)) {
                         onOpenSubScreen(SubScreen.STUDY_VAULT, null, null)
                     }
-                    LibraryTile("Personal Vault", Icons.Filled.Bookmark, GoldShield, Modifier.weight(1f)) {
-                        onOpenSubScreen(SubScreen.PRO_VAULT, "SAVED", null)
+                    LibraryTile("Personal Vault", Icons.Filled.WorkspacePremium, GoldShield, Modifier.weight(1f)) {
+                        onOpenSubScreen(SubScreen.PRO_VAULT, null, null)
+                    }
+                    LibraryTile("Analytics", Icons.Filled.Analytics, CyanSpark, Modifier.weight(1f)) {
+                        scope.launch { listState.animateScrollToItem(6) }
                     }
                     LibraryTile("Special", Icons.Filled.AutoAwesome, DinuCrimson, Modifier.weight(1f)) {
                         onOpenSubScreen(SubScreen.STUDY_LIBRARY, "SPECIAL", null)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LibraryTile("3D Library", Icons.Filled.ViewInAr, CyanSpark, Modifier.weight(1f)) {
+                        onOpenSubScreen(SubScreen.THREE_D_LIBRARY, null, null)
+                    }
+                    LibraryTile("Mistakes", Icons.Filled.Warning, DinuCrimson, Modifier.weight(1f)) {
+                        onOpenSubScreen(SubScreen.MISTAKE_NOTEBOOK, null, null)
+                    }
+                    LibraryTile("FSRS Recall", Icons.Filled.Psychology, VioletAi, Modifier.weight(1f)) {
+                        onOpenSubScreen(SubScreen.FSRS_RECALL, null, null)
                     }
                     LibraryTile("Suggest", Icons.Filled.Flag, Color(0xFFF43F5E), Modifier.weight(1f)) {
                         onOpenReportModal()
                     }
                 }
             }
+        }
+
+        // 5.5 Multi-Graph Practice & Mastery Analytics Hub
+        item {
+            AnalyticsHubSection(
+                dashboard = analyticsDashboard,
+                onDrillWeakConcept = onDrillWeakConcept
+            )
         }
 
         // 6. Master Admin & AI Upload & Modules Studio Bar (Strictly Visible ONLY in Admin Mode)
@@ -585,9 +653,10 @@ fun HomeScreen(
                     }
                     OutlinedButton(
                         onClick = {
+                            val url = whatsappChannelUrl.ifBlank { "https://whatsapp.com/channel/" }
                             runCatching {
                                 context.startActivity(
-                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://whatsapp.com/channel/"))
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(url))
                                 )
                             }
                         },

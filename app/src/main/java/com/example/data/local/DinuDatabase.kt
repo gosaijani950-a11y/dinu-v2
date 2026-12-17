@@ -101,7 +101,7 @@ data class LocalSecretArchiveEntity(
 @Entity(tableName = "sync_outbox")
 data class SyncOutboxEntity(
     @PrimaryKey val id: String,
-    val actionType: String, // QUIZ_LOG, REPORT, SUGGESTION
+    val actionType: String, // QUIZ_LOG, REPORT, SUGGESTION, COMMUNITY_MSG, SECRET_MSG
     val summary: String,
     val payloadIntA: Int = 0,
     val payloadIntB: Int = 0,
@@ -189,6 +189,102 @@ data class CustomChapterEntity(
     val createdAtMillis: Long = System.currentTimeMillis()
 )
 
+// --- New Entities: Local-First Practice Telemetry, Concept Mastery, Chat Outbox/Cache, Admin Audit ---
+
+@Entity(tableName = "practice_telemetry_logs")
+data class PracticeTelemetryEntity(
+    @PrimaryKey val id: String, // "${dateKey}::${subject}::${chapter}"
+    val dateKey: String,        // YYYY-MM-DD
+    val subject: String,
+    val chapter: String,
+    val conceptTag: String = "",
+    val questionsAttempted: Int = 0,
+    val correctCount: Int = 0,
+    val wrongCount: Int = 0,
+    val timeSpentSec: Int = 0,
+    val studyMinutes: Int = 0,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "concept_mastery_stats")
+data class ConceptMasteryEntity(
+    @PrimaryKey val id: String, // "${subject}::${chapter}::${concept}"
+    val subject: String,
+    val chapter: String,
+    val concept: String,
+    val attempts: Int = 0,
+    val correctCount: Int = 0,
+    val masteryPct: Int = 0,
+    val lastPracticedMillis: Long = System.currentTimeMillis(),
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "local_community_messages")
+data class LocalCommunityMessageEntity(
+    @PrimaryKey val clientMessageId: String,
+    val serverId: String = "",
+    val userId: String,
+    val username: String,
+    val shieldTier: String,
+    val text: String,
+    val aiGenerated: Boolean = false,
+    val replyToId: String = "",
+    val replyToUsername: String = "",
+    val replyToPreview: String = "",
+    val isPinned: Boolean = false,
+    val mediaType: String = "",
+    val mediaId: String = "",
+    val mediaSizeMb: Double = 0.0,
+    val mediaPurgeAtMillis: Long = 0L,
+    val expiresAtMillis: Long = 0L,
+    val likedByJson: String = "[]",
+    val reportedByJson: String = "[]",
+    val deliveryStatus: String = "SENDING", // SENDING, SENT, FAILED
+    val retryCount: Int = 0,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "local_secret_messages")
+data class LocalSecretMessageEntity(
+    @PrimaryKey val clientMessageId: String,
+    val serverId: String = "",
+    val roomId: String,
+    val senderId: String,
+    val senderName: String,
+    val text: String,
+    val replyPreview: String = "",
+    val commandTag: String = "",
+    val mediaType: String = "",
+    val mediaId: String = "",
+    val mediaExpiresAtMillis: Long = 0L,
+    val ttlSeconds: Long = 90L,
+    val expiresAtMillis: Long = 0L,
+    val deliveredToJson: String = "[]",
+    val seenByJson: String = "[]",
+    val deliveryStatus: String = "SENDING", // SENDING, SENT, DELIVERED, SEEN, FAILED
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "admin_audit_logs")
+data class AdminAuditLogEntity(
+    @PrimaryKey val id: String,
+    val adminLabel: String,
+    val action: String,
+    val targetUserId: String = "",
+    val targetLabel: String = "",
+    val details: String = "",
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "cached_crm_students")
+data class CachedCrmStudentEntity(
+    @PrimaryKey val userId: String,
+    val jsonPayload: String,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface DinuVaultDao {
     @Query("SELECT * FROM study_folders ORDER BY createdAtMillis ASC")
@@ -212,6 +308,9 @@ interface DinuVaultDao {
     // Private Vault Items (100% local nested vault store)
     @Query("SELECT * FROM private_vault_items ORDER BY createdAtMillis DESC")
     fun observePrivateVaultItems(): Flow<List<PrivateVaultItemEntity>>
+
+    @Query("SELECT * FROM private_vault_items")
+    suspend fun getAllPrivateVaultItemsSnapshot(): List<PrivateVaultItemEntity>
 
     @Query("SELECT * FROM private_vault_items WHERE folderId = :folderId ORDER BY createdAtMillis DESC")
     suspend fun getPrivateVaultItemsByFolder(folderId: String): List<PrivateVaultItemEntity>
@@ -240,6 +339,9 @@ interface DinuVaultDao {
     @Query("SELECT * FROM vault_entries ORDER BY createdAtMillis DESC")
     fun observeVaultEntries(): Flow<List<VaultEntryEntity>>
 
+    @Query("SELECT * FROM vault_entries")
+    suspend fun getAllVaultEntriesSnapshot(): List<VaultEntryEntity>
+
     @Query("SELECT * FROM vault_entries WHERE folderId = :folderId ORDER BY createdAtMillis DESC")
     suspend fun getEntriesByFolder(folderId: String): List<VaultEntryEntity>
 
@@ -258,6 +360,9 @@ interface DinuVaultDao {
     @Query("SELECT * FROM saved_ai_answers ORDER BY createdAtMillis DESC")
     fun observeAiAnswers(): Flow<List<SavedAiAnswerEntity>>
 
+    @Query("SELECT * FROM saved_ai_answers")
+    suspend fun getAllAiAnswersSnapshot(): List<SavedAiAnswerEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAiAnswer(answer: SavedAiAnswerEntity)
 
@@ -266,6 +371,9 @@ interface DinuVaultDao {
 
     @Query("SELECT * FROM mistake_notes ORDER BY lastAttemptMillis DESC")
     fun observeMistakeNotes(): Flow<List<MistakeNoteEntity>>
+
+    @Query("SELECT * FROM mistake_notes")
+    suspend fun getAllMistakeNotesSnapshot(): List<MistakeNoteEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMistakeNote(note: MistakeNoteEntity)
@@ -278,6 +386,9 @@ interface DinuVaultDao {
 
     @Query("SELECT * FROM fsrs_cards ORDER BY dueAtMillis ASC")
     fun observeFsrsCards(): Flow<List<FsrsCardEntity>>
+
+    @Query("SELECT * FROM fsrs_cards")
+    suspend fun getAllFsrsCardsSnapshot(): List<FsrsCardEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFsrsCard(card: FsrsCardEntity)
@@ -309,11 +420,17 @@ interface DinuVaultDao {
     @Query("SELECT * FROM personal_bests ORDER BY updatedAtMillis DESC")
     fun observeAllPersonalBests(): Flow<List<PersonalBestEntity>>
 
+    @Query("SELECT * FROM personal_bests")
+    suspend fun getAllPersonalBestsSnapshot(): List<PersonalBestEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPersonalBest(best: PersonalBestEntity)
 
     @Query("SELECT * FROM studio_quizzes ORDER BY updatedAtMillis DESC")
     fun observeStudioQuizzes(): Flow<List<StudioQuizEntity>>
+
+    @Query("SELECT * FROM studio_quizzes")
+    suspend fun getAllStudioQuizzesSnapshot(): List<StudioQuizEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertStudioQuiz(quiz: StudioQuizEntity)
@@ -356,18 +473,88 @@ interface DinuVaultDao {
     @Query("SELECT * FROM uploaded_modules ORDER BY isStarred DESC, updatedAtMillis DESC")
     fun observeUploadedModules(): Flow<List<UploadedModuleEntity>>
 
+    @Query("SELECT * FROM uploaded_modules")
+    suspend fun getAllUploadedModulesSnapshot(): List<UploadedModuleEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertUploadedModule(module: UploadedModuleEntity)
 
     @Query("DELETE FROM uploaded_modules WHERE id = :moduleId")
     suspend fun deleteUploadedModule(moduleId: String)
 
-    // --- Custom Chapters (Admin on-the-fly Chapter Additions) ---
+    // --- Custom Chapters ---
     @Query("SELECT * FROM custom_chapters ORDER BY createdAtMillis ASC")
     fun observeCustomChapters(): Flow<List<CustomChapterEntity>>
 
+    @Query("SELECT * FROM custom_chapters")
+    suspend fun getAllCustomChaptersSnapshot(): List<CustomChapterEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCustomChapter(chapter: CustomChapterEntity)
+
+    // --- Local-First Practice Telemetry & Concept Mastery ---
+    @Query("SELECT * FROM practice_telemetry_logs ORDER BY dateKey ASC")
+    fun observePracticeTelemetry(): Flow<List<PracticeTelemetryEntity>>
+
+    @Query("SELECT * FROM practice_telemetry_logs")
+    suspend fun getAllPracticeTelemetrySnapshot(): List<PracticeTelemetryEntity>
+
+    @Query("SELECT * FROM practice_telemetry_logs WHERE id = :id LIMIT 1")
+    suspend fun getPracticeTelemetryById(id: String): PracticeTelemetryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPracticeTelemetry(item: PracticeTelemetryEntity)
+
+    @Query("SELECT * FROM concept_mastery_stats ORDER BY masteryPct ASC, attempts DESC")
+    fun observeConceptMastery(): Flow<List<ConceptMasteryEntity>>
+
+    @Query("SELECT * FROM concept_mastery_stats")
+    suspend fun getAllConceptMasterySnapshot(): List<ConceptMasteryEntity>
+
+    @Query("SELECT * FROM concept_mastery_stats WHERE id = :id LIMIT 1")
+    suspend fun getConceptMasteryById(id: String): ConceptMasteryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertConceptMastery(item: ConceptMasteryEntity)
+
+    // --- Local Community Chat Optimistic & Outbox Cache ---
+    @Query("SELECT * FROM local_community_messages ORDER BY createdAtMillis ASC")
+    fun observeLocalCommunityMessages(): Flow<List<LocalCommunityMessageEntity>>
+
+    @Query("SELECT * FROM local_community_messages WHERE deliveryStatus IN ('SENDING', 'FAILED') ORDER BY createdAtMillis ASC")
+    suspend fun getPendingCommunityMessages(): List<LocalCommunityMessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertLocalCommunityMessage(msg: LocalCommunityMessageEntity)
+
+    @Query("DELETE FROM local_community_messages WHERE clientMessageId = :clientId OR serverId = :serverId")
+    suspend fun deleteLocalCommunityMessage(clientId: String, serverId: String)
+
+    // --- Local Secret Chat Optimistic & Sub-Second Status Cache ---
+    @Query("SELECT * FROM local_secret_messages WHERE roomId = :roomId ORDER BY createdAtMillis ASC")
+    fun observeLocalSecretMessages(roomId: String): Flow<List<LocalSecretMessageEntity>>
+
+    @Query("SELECT * FROM local_secret_messages ORDER BY createdAtMillis DESC")
+    fun observeAllLocalSecretMessages(): Flow<List<LocalSecretMessageEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertLocalSecretMessage(msg: LocalSecretMessageEntity)
+
+    @Query("DELETE FROM local_secret_messages WHERE roomId = :roomId AND (clientMessageId = :msgId OR serverId = :msgId)")
+    suspend fun deleteLocalSecretMessage(roomId: String, msgId: String)
+
+    // --- Admin Audit Ledger & Cached CRM ---
+    @Query("SELECT * FROM admin_audit_logs ORDER BY createdAtMillis DESC LIMIT 120")
+    fun observeAdminAuditLogs(): Flow<List<AdminAuditLogEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAdminAuditLog(log: AdminAuditLogEntity)
+
+    @Query("SELECT * FROM cached_crm_students ORDER BY updatedAtMillis DESC")
+    fun observeCachedCrmStudents(): Flow<List<CachedCrmStudentEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCachedCrmStudent(student: CachedCrmStudentEntity)
 }
 
 @Database(
@@ -385,9 +572,15 @@ interface DinuVaultDao {
         StudyVaultFolderEntity::class,
         StudyVaultLinkEntity::class,
         UploadedModuleEntity::class,
-        CustomChapterEntity::class
+        CustomChapterEntity::class,
+        PracticeTelemetryEntity::class,
+        ConceptMasteryEntity::class,
+        LocalCommunityMessageEntity::class,
+        LocalSecretMessageEntity::class,
+        AdminAuditLogEntity::class,
+        CachedCrmStudentEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class DinuDatabase : RoomDatabase() {

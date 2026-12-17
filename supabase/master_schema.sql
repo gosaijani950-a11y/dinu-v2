@@ -512,12 +512,289 @@ CREATE POLICY duels_write ON public.duel_matches
   FOR ALL USING (auth.uid() = host_id OR auth.uid() = guest_id OR status = 'WAITING');
 
 -- -----------------------------------------------------------------------------
--- 13. SUPABASE REALTIME PUBLICATIONS
+-- 13. RUNTIME AI & BACKEND CONFIG, LAB SIMULATORS, 3D MODELS & MODULES
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.app_runtime_config (
+  id TEXT PRIMARY KEY DEFAULT 'global',
+  gemini_api_key TEXT NOT NULL DEFAULT '',
+  gemini_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+  ai_capability TEXT NOT NULL DEFAULT 'MEDIUM',
+  cloudflare_worker_url TEXT NOT NULL DEFAULT 'https://dinuv2.finu352.workers.dev',
+  updated_by TEXT NOT NULL DEFAULT 'admin',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.app_runtime_config ADD COLUMN IF NOT EXISTS gemini_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash';
+ALTER TABLE public.app_runtime_config ADD COLUMN IF NOT EXISTS ai_capability TEXT NOT NULL DEFAULT 'MEDIUM';
+
+INSERT INTO public.app_runtime_config (id, gemini_model, ai_capability, cloudflare_worker_url)
+VALUES ('global', 'gemini-2.5-flash', 'MEDIUM', 'https://dinuv2.finu352.workers.dev')
+ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS public.header_tap_config (
+  id TEXT PRIMARY KEY DEFAULT 'global',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  updated_by TEXT NOT NULL DEFAULT 'admin',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.published_quiz_modules (
+  module_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT 'ALL',
+  chapter TEXT NOT NULL DEFAULT 'All Chapters',
+  version_number BIGINT NOT NULL DEFAULT 1,
+  question_count BIGINT NOT NULL DEFAULT 0,
+  questions_json TEXT NOT NULL DEFAULT '[]',
+  published_by TEXT NOT NULL DEFAULT 'admin',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.sub_admins (
+  sub_admin_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  handle_or_email TEXT NOT NULL DEFAULT '',
+  access_key TEXT NOT NULL,
+  resolve_reports BOOLEAN NOT NULL DEFAULT true,
+  publish_content BOOLEAN NOT NULL DEFAULT true,
+  edit_user_codes BOOLEAN NOT NULL DEFAULT false,
+  manage_app_lock BOOLEAN NOT NULL DEFAULT false,
+  manage_emergency_box BOOLEAN NOT NULL DEFAULT false,
+  manage_squads BOOLEAN NOT NULL DEFAULT true,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.lab_simulators (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT 'Physics',
+  chapter TEXT NOT NULL DEFAULT 'General',
+  description_hindi TEXT NOT NULL DEFAULT '',
+  formula_tag TEXT NOT NULL DEFAULT '',
+  ncert_ref TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'AI_PROMPT_SIM',
+  interactive_html TEXT NOT NULL,
+  controls_summary TEXT NOT NULL DEFAULT '',
+  is_published BOOLEAN NOT NULL DEFAULT true,
+  created_by TEXT NOT NULL DEFAULT 'admin',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.three_d_models (
+  id TEXT PRIMARY KEY,
+  folder_id TEXT NOT NULL DEFAULT 'f_chem_bond_vsepr',
+  subject_name TEXT NOT NULL DEFAULT 'Chemistry',
+  chapter_name TEXT NOT NULL DEFAULT 'Chemical Bonding',
+  topic_name TEXT NOT NULL DEFAULT '3D Model',
+  title TEXT NOT NULL,
+  description_hindi TEXT NOT NULL DEFAULT '',
+  ncert_ref TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'AI_GENERATED',
+  preset_key TEXT NOT NULL DEFAULT '',
+  code_or_url TEXT NOT NULL DEFAULT '',
+  hotspot_labels_json TEXT NOT NULL DEFAULT '[]',
+  is_public BOOLEAN NOT NULL DEFAULT true,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.app_runtime_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.header_tap_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.published_quiz_modules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sub_admins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.lab_simulators ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.three_d_models ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY runtime_config_read ON public.app_runtime_config FOR SELECT USING (true);
+CREATE POLICY runtime_config_write ON public.app_runtime_config FOR ALL USING (public.is_dinu_admin());
+
+CREATE POLICY header_tap_read ON public.header_tap_config FOR SELECT USING (true);
+CREATE POLICY header_tap_write ON public.header_tap_config FOR ALL USING (public.is_dinu_admin());
+
+CREATE POLICY pub_modules_read ON public.published_quiz_modules FOR SELECT USING (true);
+CREATE POLICY pub_modules_write ON public.published_quiz_modules FOR ALL USING (public.is_dinu_admin());
+
+CREATE POLICY sub_admins_admin_only ON public.sub_admins FOR ALL USING (public.is_dinu_admin());
+
+CREATE POLICY lab_sims_read ON public.lab_simulators FOR SELECT USING (is_published = true OR public.is_dinu_admin());
+CREATE POLICY lab_sims_write ON public.lab_simulators FOR ALL USING (public.is_dinu_admin());
+
+CREATE POLICY three_d_read ON public.three_d_models FOR SELECT USING (is_public = true OR public.is_dinu_admin());
+CREATE POLICY three_d_write ON public.three_d_models FOR ALL USING (public.is_dinu_admin());
+
+-- -----------------------------------------------------------------------------
+-- 14. SUPABASE REALTIME PUBLICATIONS
 -- -----------------------------------------------------------------------------
 ALTER PUBLICATION supabase_realtime ADD TABLE
   public.community_messages,
   public.secret_messages,
   public.secret_rooms,
   public.app_lock_config,
+  public.app_runtime_config,
+  public.lab_simulators,
+  public.three_d_models,
   public.duel_matches,
   public.emergency_tickets;
+
+-- =============================================================================
+-- 14. V2 UPGRADE EXTENSIONS: 3-TABLE CRM, AUDIT LEDGER, AI HUB, FEATURE FLAGS
+-- =============================================================================
+
+ALTER TABLE public.students
+  ADD COLUMN IF NOT EXISTS active_device_count INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS primary_device_label TEXT NOT NULL DEFAULT 'Android Primary',
+  ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS moderation_mode TEXT NOT NULL DEFAULT 'ACTIVE',
+  ADD COLUMN IF NOT EXISTS mute_until_ms BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS registered_source TEXT NOT NULL DEFAULT 'students';
+
+ALTER TABLE public.app_lock_config
+  ADD COLUMN IF NOT EXISTS scheduled_lock_enabled BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS lock_start_ms BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS lock_end_ms BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS lock_headline TEXT NOT NULL DEFAULT 'DINU NEET 2027 • Access Lock',
+  ADD COLUMN IF NOT EXISTS lock_message TEXT NOT NULL DEFAULT 'Admin has activated Smart Access Key lock.',
+  ADD COLUMN IF NOT EXISTS config_version BIGINT NOT NULL DEFAULT 1;
+
+ALTER TABLE public.community_messages
+  ADD COLUMN IF NOT EXISTS client_message_id TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS reply_to_id TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS reply_to_username TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS reply_to_preview TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS media_type TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS media_id TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS media_size_mb DOUBLE PRECISION NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS media_purge_at_ms BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS self_destruct_at_ms BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS liked_by_uids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  ADD COLUMN IF NOT EXISTS reported_by_uids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+
+ALTER TABLE public.secret_rooms
+  ADD COLUMN IF NOT EXISTS typing_updated_at_ms BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS partner_online BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS partner_last_seen_ms BIGINT NOT NULL DEFAULT 0;
+
+ALTER TABLE public.secret_messages
+  ADD COLUMN IF NOT EXISTS client_message_id TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS public.student_registry (
+  user_id TEXT PRIMARY KEY,
+  full_name TEXT NOT NULL DEFAULT 'NEET Aspirant',
+  username TEXT NOT NULL DEFAULT 'aspirant',
+  mobile TEXT NOT NULL DEFAULT '',
+  security_code TEXT NOT NULL DEFAULT '4829',
+  secret_code TEXT NOT NULL DEFAULT 'NEET27',
+  registered_source TEXT NOT NULL DEFAULT 'student_registry',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.app_registered_users (
+  user_id TEXT PRIMARY KEY,
+  full_name TEXT NOT NULL DEFAULT 'NEET Aspirant',
+  username TEXT NOT NULL DEFAULT 'aspirant',
+  mobile TEXT NOT NULL DEFAULT '',
+  security_code TEXT NOT NULL DEFAULT '4829',
+  secret_code TEXT NOT NULL DEFAULT 'NEET27',
+  streak_days INTEGER NOT NULL DEFAULT 1,
+  total_points BIGINT NOT NULL DEFAULT 0,
+  active_device_count INTEGER NOT NULL DEFAULT 1,
+  primary_device_label TEXT NOT NULL DEFAULT 'Android Primary',
+  session_version INTEGER NOT NULL DEFAULT 1,
+  moderation_mode TEXT NOT NULL DEFAULT 'ACTIVE',
+  mute_until_ms BIGINT NOT NULL DEFAULT 0,
+  last_seen_at_ms BIGINT NOT NULL DEFAULT 0,
+  registered_at_ms BIGINT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.feature_flags_config (
+  id TEXT PRIMARY KEY DEFAULT 'global',
+  floating_dinu_ai_enabled BOOLEAN NOT NULL DEFAULT true,
+  community_chat_enabled BOOLEAN NOT NULL DEFAULT true,
+  community_min_credits INTEGER NOT NULL DEFAULT 35,
+  secret_chat_enabled BOOLEAN NOT NULL DEFAULT true,
+  three_d_labs_enabled BOOLEAN NOT NULL DEFAULT true,
+  arena_enabled BOOLEAN NOT NULL DEFAULT true,
+  exam_lockdown_enabled BOOLEAN NOT NULL DEFAULT false,
+  emergency_read_only_vault_mode BOOLEAN NOT NULL DEFAULT false,
+  banner_show BOOLEAN NOT NULL DEFAULT false,
+  banner_text TEXT NOT NULL DEFAULT '',
+  banner_priority TEXT NOT NULL DEFAULT 'INFO',
+  config_version BIGINT NOT NULL DEFAULT 1,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO public.feature_flags_config (id) VALUES ('global') ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS public.ai_runtime_config (
+  id TEXT PRIMARY KEY DEFAULT 'global',
+  gemini_api_key TEXT NOT NULL DEFAULT '',
+  primary_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash',
+  fallback_model TEXT NOT NULL DEFAULT 'gemini-2.5-flash-lite',
+  relay_via_worker BOOLEAN NOT NULL DEFAULT true,
+  temperature DOUBLE PRECISION NOT NULL DEFAULT 0.35,
+  updated_by TEXT NOT NULL DEFAULT 'Admin',
+  updated_at_ms BIGINT NOT NULL DEFAULT 0
+);
+
+INSERT INTO public.ai_runtime_config (id) VALUES ('global') ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS public.admin_audit_logs (
+  id TEXT PRIMARY KEY,
+  admin_label TEXT NOT NULL DEFAULT 'Admin',
+  action TEXT NOT NULL,
+  target_user_id TEXT NOT NULL DEFAULT '',
+  target_label TEXT NOT NULL DEFAULT '',
+  details TEXT NOT NULL DEFAULT '',
+  created_at_ms BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS public.published_quiz_modules (
+  id TEXT PRIMARY KEY,
+  module_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT 'ALL',
+  chapter TEXT NOT NULL DEFAULT 'All 119 Chapters',
+  version_number BIGINT NOT NULL DEFAULT 1,
+  question_count BIGINT NOT NULL DEFAULT 0,
+  questions_json TEXT NOT NULL DEFAULT '[]',
+  published_by TEXT NOT NULL DEFAULT 'Admin',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.sub_admins (
+  id TEXT PRIMARY KEY,
+  sub_admin_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  handle_or_email TEXT NOT NULL DEFAULT '',
+  access_key TEXT NOT NULL,
+  resolve_reports BOOLEAN NOT NULL DEFAULT true,
+  publish_content BOOLEAN NOT NULL DEFAULT true,
+  edit_user_codes BOOLEAN NOT NULL DEFAULT false,
+  manage_app_lock BOOLEAN NOT NULL DEFAULT false,
+  manage_emergency_box BOOLEAN NOT NULL DEFAULT false,
+  manage_squads BOOLEAN NOT NULL DEFAULT true,
+  created_by TEXT NOT NULL DEFAULT 'Master Admin',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.community_settings (
+  id TEXT PRIMARY KEY DEFAULT 'global',
+  is_locked BOOLEAN NOT NULL DEFAULT false,
+  global_self_destruct_enabled BOOLEAN NOT NULL DEFAULT false,
+  global_self_destruct_seconds INTEGER NOT NULL DEFAULT 30,
+  slow_mode_seconds INTEGER NOT NULL DEFAULT 0,
+  blocked_community_uids TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  updated_by TEXT NOT NULL DEFAULT 'Admin',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO public.community_settings (id) VALUES ('global') ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS public.header_tap_config (
+  id TEXT PRIMARY KEY DEFAULT 'global',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  updated_by TEXT NOT NULL DEFAULT 'Admin',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+

@@ -2,31 +2,257 @@ name: Build DINU NEET V2 APK
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_github_release:
+        description: 'Publish direct .apk download to GitHub Releases (latest-apk)'
+        required: false
+        type: boolean
+        default: true
   push:
     branches:
       - main
+      - master
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
+  build-apk:
+    name: Build & Package Installable APK
     runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    timeout-minutes: 30
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
         with:
-          java-version: '17'
+          java-version: '21'
           distribution: 'temurin'
 
-      - name: Grant execute permission for gradlew
+      - name: Setup Android SDK 35 & Accept Licenses
+        shell: bash
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "❌ Android SDK root not found at $SDK_ROOT"
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER_BIN=""
+          for candidate in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_ROOT/cmdline-tools/bin/sdkmanager" \
+            "$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER_BIN="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER_BIN" ]; then
+            echo "❌ sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+
+          echo "✅ Using preinstalled sdkmanager: $SDKMANAGER_BIN"
+          echo "$(dirname "$SDKMANAGER_BIN")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          # Accept all Android SDK licenses cleanly without SIGPIPE failure
+          set +o pipefail
+          yes | "$SDKMANAGER_BIN" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          PACKAGES_TO_INSTALL=()
+          if [ ! -d "$SDK_ROOT/platform-tools" ]; then
+            PACKAGES_TO_INSTALL+=("platform-tools")
+          fi
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ]; then
+            PACKAGES_TO_INSTALL+=("platforms;android-35")
+          fi
+          if [ ! -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            PACKAGES_TO_INSTALL+=("build-tools;35.0.0")
+          fi
+
+          if [ ${#PACKAGES_TO_INSTALL[@]} -gt 0 ]; then
+            echo "📦 Installing missing SDK packages: ${PACKAGES_TO_INSTALL[*]}"
+            "$SDKMANAGER_BIN" --sdk_root="$SDK_ROOT" "${PACKAGES_TO_INSTALL[@]}"
+          else
+            echo "✅ Android SDK 35 platform & build-tools 35.0.0 already preinstalled!"
+          fi
+
+      - name: Setup Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Restore & Verify Debug Keystore
+        shell: bash
+        run: |
+          set -e
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          else
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          keytool -list -keystore debug.keystore -storepass android >/dev/null
+          echo "✅ Debug keystore verified cleanly."
+
+      - name: Prepare .env Safely from GitHub Secrets
+        shell: bash
+        env:
+          CLOUDFLARE_WORKER_URL: ${{ secrets.CLOUDFLARE_WORKER_URL }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os
+
+          defaults = {
+              "CLOUDFLARE_WORKER_URL": "https://dinuv2.finu352.workers.dev",
+              "SUPABASE_URL": "https://example.supabase.co",
+              "SUPABASE_ANON_KEY": "your_supabase_anon_key",
+              "GEMINI_API_KEY": "your_gemini_api_key",
+          }
+
+          if os.path.exists(".env.example"):
+              with open(".env.example", "r", encoding="utf-8") as f:
+                  for raw in f:
+                      line = raw.strip()
+                      if not line or line.startswith("#") or "=" not in line:
+                          continue
+                      k, v = line.split("=", 1)
+                      k = k.strip()
+                      v = v.strip().strip('"').strip("'")
+                      if k in defaults and v and "example.workers.dev" not in v:
+                          defaults[k] = v
+
+          for k in list(defaults.keys()):
+              env_val = os.environ.get(k, "").strip().replace("\r", "").replace("\n", "")
+              if env_val:
+                  defaults[k] = env_val.strip('"').strip("'")
+
+          with open(".env", "w", encoding="utf-8") as f:
+              for k, v in defaults.items():
+                  escaped = v.replace("\\", "\\\\").replace('"', '\\"')
+                  f.write(f'{k}="{escaped}"\n')
+
+          print("✅ Generated clean .env without duplicate keys.")
+          PY
+
+      - name: Make gradlew Executable
+        shell: bash
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Build Signed Installable APK (Gradle 9.3.1)
+        shell: bash
+        run: |
+          set -e
+          gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
+      - name: Verify APK Signature & Prepare Direct APK Files
+        id: pkg
+        shell: bash
+        run: |
+          set -e
+          SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "❌ APK not found at $SRC_APK"
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER_BIN=$(find "$SDK_ROOT/build-tools" -name "apksigner" 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER_BIN" ]; then
+            "$APKSIGNER_BIN" verify --print-certs "$SRC_APK"
+            echo "✅ APK signature verified for direct Android installation."
+          fi
+
+          mkdir -p dist-apk
+          LATEST_APK="dist-apk/Dinu-NEET-V2-latest.apk"
+          cp "$SRC_APK" "$LATEST_APK"
+
+          APK_SIZE=$(du -h "$LATEST_APK" | cut -f1)
+          echo "latest_apk=$LATEST_APK" >> "$GITHUB_OUTPUT"
+          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
+          ls -lh dist-apk/
+
+      - name: Upload APK to GitHub Actions Artifacts
+        uses: actions/upload-artifact@v6
         with:
-          name: dinu-neet-v2-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: Dinu-NEET-V2-APK-b${{ github.run_number }}
+          path: ${{ steps.pkg.outputs.latest_apk }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish Direct .APK to GitHub Releases (1-Tap Phone Install)
+        id: release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_github_release != false }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          TAG="latest-apk"
+          LATEST_APK="${{ steps.pkg.outputs.latest_apk }}"
+          TITLE="DINU NEET V2 • Latest Direct APK (Build #${{ github.run_number }})"
+          NOTES="Direct Android-installable APK built cleanly via GitHub Actions (Build #${{ github.run_number }}, Commit \`${{ github.sha }}\`). Tap **Dinu-NEET-V2-latest.apk** below to download & install directly on Android."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --prerelease=false
+            gh release upload "$TAG" "$LATEST_APK" --clobber
+          else
+            gh release create "$TAG" "$LATEST_APK" \
+              --target "${{ github.sha }}" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          fi
+          RC=$?
+          if [ $RC -eq 0 ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "direct_url=https://github.com/${{ github.repository }}/releases/download/${TAG}/Dinu-NEET-V2-latest.apk" >> "$GITHUB_OUTPUT"
+            echo "✅ Published direct .apk to GitHub Release tag '$TAG'!"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "⚠️ Release upload skipped (enable 'Read and write permissions' in Repo Settings -> Actions -> General if needed). Actions Artifact is still uploaded!"
+          fi
+          exit 0
+
+      - name: Write Direct Download Summary
+        shell: bash
+        run: |
+          {
+            echo "## ✅ DINU NEET V2 APK Built Successfully!"
+            echo "- **Build Number:** #${{ github.run_number }}"
+            echo "- **APK Size:** ${{ steps.pkg.outputs.apk_size }}"
+            echo "- **Package ID:** \`com.aistudio.dinuneet.vtwkrm\`"
+            echo ""
+            if [ "${{ steps.release.outputs.published }}" = "true" ]; then
+              echo "### 📲 Direct 1-Tap APK Download (No ZIP!):"
+              echo "👉 **[Download Dinu-NEET-V2-latest.apk](${{ steps.release.outputs.direct_url }})**"
+              echo ""
+            fi
+            echo "### 📦 Backup Download (Actions Artifact):"
+            echo "Scroll down to **Artifacts** on this run page and download **\`Dinu-NEET-V2-APK-b${{ github.run_number }}\`** (extract the ZIP once to get \`Dinu-NEET-V2-latest.apk\`)."
+          } >> "$GITHUB_STEP_SUMMARY"

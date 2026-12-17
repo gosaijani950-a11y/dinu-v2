@@ -10,8 +10,10 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,6 +36,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
@@ -52,6 +55,8 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -69,10 +74,12 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -98,9 +105,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -110,20 +120,21 @@ import com.example.data.local.DinuDatabase
 import com.example.data.local.LocalAuthSession
 import com.example.data.local.PrivateVaultBlobStorage
 import com.example.data.local.UserPreferences
+import com.example.data.model.BannerPriority
 import com.example.data.model.HeaderTapAction
 import com.example.data.model.MainTab
 import com.example.data.model.NeetQuestion
+import com.example.data.model.NeetSubject
+import com.example.data.model.QuestionBasis
 import com.example.data.model.QuizDeliveryMode
+import com.example.data.model.QuizDifficulty
 import com.example.data.model.QuizSetupConfig
 import com.example.data.model.ShieldTier
 import com.example.data.model.SubScreen
+import com.example.data.model.UserProfile
 import com.example.data.remote.DinuAiRepository
 import com.example.data.remote.DinuFirestoreRepository
-import com.example.data.remote.attemptAutoSignIn
-import com.example.data.remote.authStateFlow
-import com.example.data.remote.signOutUser
 import com.example.data.seed.NeetQuestionBank
-import com.example.firebase.configureAppCheck
 import com.example.ui.components.AntiPiracyWatermarkOverlay
 import com.example.ui.components.AuthScreen
 import com.example.ui.components.MoveToVaultFolderDialog
@@ -159,17 +170,17 @@ import com.example.ui.screens.StreakCalendarBottomSheet
 import com.example.ui.screens.StudyLibraryScreen
 import com.example.ui.screens.StudyVaultScreen
 import com.example.ui.screens.TabbedNotificationsDialog
+import com.example.ui.screens.TrapHunterLauncherScreen
 import com.example.ui.screens.VideoDocQuizScreen
 import com.example.ui.screens.VisualLab3DScreen
 import com.example.ui.screens.VoiceRevisionScreen
+import com.example.ui.theme.CyanSpark
+import com.example.ui.theme.DinuCrimson
 import com.example.ui.theme.DinuNeetTheme
 import com.example.ui.theme.EmeraldRank
+import com.example.ui.theme.GoldShield
 import com.example.ui.theme.VioletAi
 import com.example.ui.viewmodel.DinuViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -205,8 +216,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        configureAppCheck(this, intent)
-
         enableEdgeToEdge()
         setContent {
             AppRoot()
@@ -218,232 +227,292 @@ class MainActivity : ComponentActivity() {
 fun AppRoot() {
     val context = LocalContext.current
     val appContext = context.applicationContext
+    val localPrefs = remember(appContext) { UserPreferences(appContext) }
+    val prefsState by localPrefs.prefsFlow.collectAsStateWithLifecycle(initialValue = AppPrefsState())
+    var gateAdminUnlocked by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-    val currentUser by Firebase.auth.authStateFlow().collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
 
-    LaunchedEffect(Unit) {
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = {},
-            onUnauthenticated = {},
-            scope = scope
-        )
+    val gateRepo = remember(appContext, prefsState.authSession.userId) {
+        DinuFirestoreRepository(appContext, prefsState.authSession.userId.ifBlank { "dinu_guest" })
+    }
+    val liveAppConfig by gateRepo.observeAppConfig().collectAsStateWithLifecycle(initialValue = null)
+    val liveSmartKeys by gateRepo.observeSmartAccessKeys().collectAsStateWithLifecycle(initialValue = emptyList())
+    val liveSubAdmins by gateRepo.observeSubAdminsForAdmin().collectAsStateWithLifecycle(initialValue = emptyList())
+
+    LaunchedEffect(gateRepo) {
+        runCatching {
+            gateRepo.refreshAppConfigAndFlags()
+            gateRepo.refreshAccessKeys()
+            gateRepo.refreshSubAdmins()
+        }
     }
 
-    val user = currentUser
-    if (user == null) {
-        val localPrefs = remember(appContext) { UserPreferences(appContext) }
-        val prefsState by localPrefs.prefsFlow.collectAsStateWithLifecycle(initialValue = AppPrefsState())
-        var gateAdminUnlocked by remember { mutableStateOf(false) }
-
-        DinuNeetTheme(darkTheme = true) {
-            if (!prefsState.authSession.isLoggedIn && !gateAdminUnlocked) {
-                AuthScreen(
-                    existingSession = prefsState.authSession,
-                    onRegisterStudent = { fullName, username, mobile, secCode, secretCode, targetYear, onResult ->
-                        scope.launch {
-                            val now = System.currentTimeMillis()
-                            localPrefs.saveAuthSession(
-                                LocalAuthSession(
-                                    isLoggedIn = true,
-                                    userId = "guest_${username.ifBlank { "user" }}",
-                                    fullName = fullName,
-                                    username = username,
-                                    mobile = mobile,
-                                    securityCode = secCode,
-                                    secretCode = secretCode,
-                                    targetYear = targetYear,
-                                    registeredAtMillis = now
-                                )
+    DinuNeetTheme(darkTheme = true) {
+        if (!prefsState.authSession.isLoggedIn && !gateAdminUnlocked) {
+            AuthScreen(
+                existingSession = prefsState.authSession,
+                onRegisterStudent = { fullName, username, mobile, secCode, secretCode, targetYear, onResult ->
+                    scope.launch {
+                        val now = System.currentTimeMillis()
+                        val uid = "user_${username.ifBlank { "dinu" }}"
+                        localPrefs.saveAuthSession(
+                            LocalAuthSession(
+                                isLoggedIn = true,
+                                userId = uid,
+                                fullName = fullName,
+                                username = username,
+                                mobile = mobile,
+                                securityCode = secCode,
+                                secretCode = secretCode,
+                                targetYear = targetYear,
+                                registeredAtMillis = now
                             )
+                        )
+                        val repo = DinuFirestoreRepository(appContext, uid)
+                        repo.ensureUserInitialized(
+                            uid = uid,
+                            displayName = fullName,
+                            email = "$username@dinu.neet",
+                            mobile = mobile,
+                            securityCode = secCode,
+                            secretCode = secretCode
+                        )
+                        repo.updateSecurityCodes(uid, mobile, secCode, secretCode)
+                        onResult(Result.success(Unit))
+                    }
+                },
+                onLoginStudent = { identifier, secCode, onResult ->
+                    scope.launch {
+                        val cleanId = identifier.trim().removePrefix("@")
+                        val currentPrefs = localPrefs.prefsFlow.first()
+                        val saved: LocalAuthSession = currentPrefs.authSession
+                        val localOk = saved.username.isNotBlank() &&
+                            (saved.username.equals(cleanId, ignoreCase = true) || saved.mobile == cleanId) &&
+                            saved.securityCode == secCode
+                        if (localOk) {
+                            localPrefs.saveAuthSession(saved.copy(isLoggedIn = true))
                             onResult(Result.success(Unit))
-                        }
-                    },
-                    onLoginStudent = { identifier, secCode, onResult ->
-                        scope.launch {
-                            val currentPrefs = localPrefs.prefsFlow.first()
-                            val saved: LocalAuthSession = currentPrefs.authSession
-                            val ok = saved.username.isNotBlank() &&
-                                (saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier) &&
-                                saved.securityCode == secCode
-                            if (ok) {
-                                val updatedSession: LocalAuthSession = saved.copy(isLoggedIn = true)
-                                localPrefs.saveAuthSession(updatedSession)
+                        } else {
+                            val remoteStudent = gateRepo.findStudentRemote(cleanId)
+                            if (remoteStudent != null && remoteStudent.securityCode == secCode) {
+                                localPrefs.saveAuthSession(
+                                    LocalAuthSession(
+                                        isLoggedIn = true,
+                                        userId = remoteStudent.userId,
+                                        fullName = remoteStudent.fullName,
+                                        username = remoteStudent.username,
+                                        mobile = remoteStudent.mobileNumber,
+                                        securityCode = remoteStudent.securityCode,
+                                        secretCode = remoteStudent.secretCode.ifBlank { "NEET27" },
+                                        targetYear = "NEET 2027",
+                                        registeredAtMillis = remoteStudent.registeredAtMillis.takeIf { it > 0L }
+                                            ?: System.currentTimeMillis()
+                                    )
+                                )
                                 onResult(Result.success(Unit))
                             } else {
                                 onResult(Result.failure(IllegalArgumentException("गलत Username/Mobile या Security Code!")))
                             }
                         }
-                    },
-                    onResetSingleCode = { identifier, resetSecurity, knownOther, newCode, onResult ->
-                        scope.launch {
-                            val currentPrefs = localPrefs.prefsFlow.first()
-                            val saved: LocalAuthSession = currentPrefs.authSession
-                            val idOk = saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier
-                            if (!idOk || newCode.length < 4) {
-                                onResult(Result.failure(IllegalArgumentException("विवरण जाँचें या कम से कम 4 अक्षर का नया कोड डालें।")))
-                                return@launch
-                            }
-                            if (resetSecurity) {
-                                if (knownOther != saved.secretCode) {
-                                    onResult(Result.failure(IllegalArgumentException("गलत Secret Code!")))
-                                } else {
-                                    localPrefs.updateSessionCodes(newCode, saved.secretCode)
-                                    onResult(Result.success(Unit))
-                                }
+                    }
+                },
+                onResetSingleCode = { identifier, resetSecurity, knownOther, newCode, onResult ->
+                    scope.launch {
+                        val cleanId = identifier.trim().removePrefix("@")
+                        val cleanNew = newCode.trim()
+                        if (cleanNew.length < 4) {
+                            onResult(Result.failure(IllegalArgumentException("नया कोड कम से कम 4 अक्षरों का होना चाहिए")))
+                            return@launch
+                        }
+                        val saved = localPrefs.prefsFlow.first().authSession
+                        val localOk = saved.username.isNotBlank() &&
+                            (saved.username.equals(cleanId, ignoreCase = true) || saved.mobile == cleanId)
+                        val remoteStudent = if (!localOk) gateRepo.findStudentRemote(cleanId) else null
+                        if (!localOk && remoteStudent == null) {
+                            onResult(Result.failure(IllegalArgumentException("विवरण जाँचें — खाता नहीं मिला")))
+                            return@launch
+                        }
+                        val targetUid = remoteStudent?.userId ?: saved.userId
+                        val targetMob = remoteStudent?.mobileNumber ?: saved.mobile
+                        val curSec = remoteStudent?.securityCode ?: saved.securityCode
+                        val curSecret = remoteStudent?.secretCode ?: saved.secretCode
+                        if (resetSecurity) {
+                            if (knownOther != curSecret) {
+                                onResult(Result.failure(IllegalArgumentException("गलत Secret Code!")))
                             } else {
-                                if (knownOther != saved.securityCode) {
-                                    onResult(Result.failure(IllegalArgumentException("गलत Security Code!")))
-                                } else {
-                                    localPrefs.updateSessionCodes(saved.securityCode, newCode)
-                                    onResult(Result.success(Unit))
-                                }
+                                if (localOk) localPrefs.updateSessionCodes(cleanNew, curSecret)
+                                if (targetUid.isNotBlank()) gateRepo.updateSecurityCodes(targetUid, targetMob, cleanNew, curSecret)
+                                onResult(Result.success(Unit))
+                            }
+                        } else {
+                            if (knownOther != curSec) {
+                                onResult(Result.failure(IllegalArgumentException("गलत Security Code!")))
+                            } else {
+                                if (localOk) localPrefs.updateSessionCodes(curSec, cleanNew)
+                                if (targetUid.isNotBlank()) gateRepo.updateSecurityCodes(targetUid, targetMob, curSec, cleanNew)
+                                onResult(Result.success(Unit))
                             }
                         }
-                    },
-                    onSubmitEmergencyRecovery = { _, _, _, onDone ->
-                        onDone("🚨 Recovery विवरण Emergency Box हेतु तैयार किया गया है।")
-                    },
-                    onAdminPinUnlock = { pin ->
-                        val ok = pin.trim().equals("DINU@2027", ignoreCase = true)
-                        if (ok) {
-                            gateAdminUnlocked = true
-                            scope.launch { localPrefs.setAdminUnlocked(true) }
+                    }
+                },
+                onSubmitEmergencyRecovery = { recName, recUser, recMobile, onDone ->
+                    scope.launch {
+                        val cleanUser = recUser.trim().removePrefix("@").ifBlank { prefsState.authSession.username.ifBlank { "aspirant" } }
+                        val remoteStudent = gateRepo.findStudentRemote(cleanUser.ifBlank { recMobile.trim() })
+                        val uid = remoteStudent?.userId ?: prefsState.authSession.userId.ifBlank { "user_$cleanUser" }
+                        val prof = UserProfile(
+                            userId = uid,
+                            fullName = recName.trim().ifBlank { remoteStudent?.fullName ?: "NEET Aspirant" },
+                            username = remoteStudent?.username ?: cleanUser,
+                            streakDays = remoteStudent?.streakDays ?: 1L,
+                            shieldTier = remoteStudent?.shieldTier ?: ShieldTier.BRONZE.name
+                        )
+                        gateRepo.submitEmergencyTicket(
+                            profile = prof,
+                            mobileNumber = recMobile.trim().ifBlank { remoteStudent?.mobileNumber.orEmpty() },
+                            securityCodeSnapshot = remoteStudent?.securityCode ?: prefsState.authSession.securityCode,
+                            secretCodeSnapshot = remoteStudent?.secretCode ?: prefsState.authSession.secretCode
+                        )
+                        onDone("🚨 Emergency Ticket Admin के Emergency Box में भेज दिया गया है! शीघ्र सहायता मिलेगी।")
+                    }
+                },
+                onAdminPinUnlock = { pin ->
+                    val clean = pin.trim()
+                    val liveKey = liveAppConfig?.activeAccessKey?.trim().orEmpty()
+                    val matchedSubAdmin = liveSubAdmins.firstOrNull {
+                        it.accessKey.isNotBlank() && it.accessKey.equals(clean, ignoreCase = true)
+                    }
+                    val isMaster = clean.equals("DINU@2027", ignoreCase = true) ||
+                        (liveKey.isNotBlank() && liveKey != "DINU2027" && clean.equals(liveKey, ignoreCase = true))
+                    val ok = isMaster || matchedSubAdmin != null
+                    if (ok) {
+                        gateAdminUnlocked = true
+                        scope.launch {
+                            localPrefs.setAdminUnlocked(true)
+                            localPrefs.setActiveAdminRoleLabel(
+                                if (matchedSubAdmin != null && !isMaster) "Sub-Admin: ${matchedSubAdmin.name}"
+                                else "Master Admin"
+                            )
                         }
-                        ok
-                    },
-                    onAuthSuccess = {}
+                    }
+                    ok
+                },
+                onAuthSuccess = {}
+            )
+        } else {
+            val effectiveLockMode = liveAppConfig?.lockMode?.ifBlank { prefsState.cachedLockMode } ?: prefsState.cachedLockMode
+            val nowMillis = System.currentTimeMillis()
+            val windowAllowsBypass = liveAppConfig?.let { cfg ->
+                cfg.scheduledLockEnabled && (
+                    (cfg.lockEndEpochMillis in 1..nowMillis) ||
+                        (cfg.lockStartEpochMillis > nowMillis)
+                    )
+            } == true
+            val combinedKeys = (liveSmartKeys + prefsState.smartAccessKeys).distinctBy { it.accessKey.uppercase() }
+            val unlockedKeyValid = prefsState.unlockedAccessKey.isNotBlank() && (
+                prefsState.unlockedAccessKey.equals("DINU@2027", ignoreCase = true) ||
+                    (liveAppConfig?.activeAccessKey?.isNotBlank() == true &&
+                        prefsState.unlockedAccessKey.equals(liveAppConfig!!.activeAccessKey.trim(), ignoreCase = true)) ||
+                    combinedKeys.any {
+                        !it.isRevoked &&
+                            it.accessKey.equals(prefsState.unlockedAccessKey, ignoreCase = true) &&
+                            (it.expiresAtMillis == 0L || it.expiresAtMillis > nowMillis)
+                    }
                 )
-            } else {
-                val locked = !gateAdminUnlocked &&
-                    !prefsState.adminUnlockedLocally &&
-                    prefsState.cachedLockMode != "NONE" &&
-                    prefsState.cachedLockMode.isNotBlank() &&
-                    prefsState.unlockedAccessKey.isBlank()
+            val locked = !gateAdminUnlocked &&
+                !prefsState.adminUnlockedLocally &&
+                !windowAllowsBypass &&
+                effectiveLockMode != "NONE" &&
+                effectiveLockMode.isNotBlank() &&
+                !unlockedKeyValid
 
-                if (locked) {
-                    AppLockGateOverlay(
-                        lockMode = prefsState.cachedLockMode,
-                        announcement = prefsState.cachedLockAnnouncement,
-                        onVerifyKey = { keyInput ->
-                            if (keyInput.trim().length >= 5) {
-                                scope.launch { localPrefs.saveUnlockedAccessKey(keyInput.trim()) }
+            if (locked) {
+                AppLockGateOverlay(
+                    lockMode = effectiveLockMode,
+                    announcement = liveAppConfig?.lockMessage?.ifBlank { liveAppConfig?.announcement.orEmpty() }
+                        ?.ifBlank { prefsState.cachedLockAnnouncement } ?: prefsState.cachedLockAnnouncement,
+                    lockHeadline = liveAppConfig?.lockHeadline ?: "DINU NEET 2027 • Access Lock",
+                    lockEndEpochMillis = if (liveAppConfig?.scheduledLockEnabled == true) liveAppConfig!!.lockEndEpochMillis else 0L,
+                    whatsappAdminNumber = liveAppConfig?.whatsappAdminNumber.orEmpty(),
+                    whatsappChannelUrl = liveAppConfig?.whatsappChannelUrl ?: "https://whatsapp.com/channel/",
+                    onVerifyKey = { keyInput ->
+                        val clean = keyInput.trim().uppercase()
+                        if (clean.length < 5) {
+                            false
+                        } else {
+                            val matchedSmart = combinedKeys.firstOrNull {
+                                !it.isRevoked &&
+                                    it.accessKey.equals(clean, ignoreCase = true) &&
+                                    (it.expiresAtMillis == 0L || it.expiresAtMillis > nowMillis) &&
+                                    (it.keyType != "LIMITED_USE" || it.usesRemaining > 0)
+                            }
+                            val matchedSubAdmin = liveSubAdmins.firstOrNull {
+                                it.accessKey.isNotBlank() && it.accessKey.equals(clean, ignoreCase = true)
+                            }
+                            val activeKey = liveAppConfig?.activeAccessKey?.trim().orEmpty()
+                            val directOk = clean == "DINU@2027" ||
+                                (activeKey.isNotBlank() && clean.equals(activeKey, ignoreCase = true)) ||
+                                matchedSmart != null ||
+                                matchedSubAdmin != null
+                            if (directOk) {
+                                scope.launch {
+                                    if (matchedSubAdmin != null && clean != "DINU@2027") {
+                                        localPrefs.setAdminUnlocked(true)
+                                        localPrefs.setActiveAdminRoleLabel("Sub-Admin: ${matchedSubAdmin.name}")
+                                    } else {
+                                        gateRepo.redeemSmartAccessKey(clean)
+                                        localPrefs.saveUnlockedAccessKey(clean)
+                                    }
+                                }
                                 true
                             } else {
+                                // Async fallback against fresh Supabase state for newly issued keys
+                                scope.launch {
+                                    val (remoteOk, sa) = gateRepo.verifyAccessKeyOrSubAdminRemote(clean)
+                                    if (remoteOk) {
+                                        if (sa != null) {
+                                            localPrefs.setAdminUnlocked(true)
+                                            localPrefs.setActiveAdminRoleLabel("Sub-Admin: ${sa.name}")
+                                        } else {
+                                            localPrefs.saveUnlockedAccessKey(clean)
+                                        }
+                                    }
+                                }
                                 false
                             }
                         }
-                    )
-                } else {
-                    AuthScreen(
-                        existingSession = prefsState.authSession,
-                        onRegisterStudent = { fullName, username, mobile, secCode, secretCode, targetYear, onResult ->
-                            scope.launch {
-                                val now = System.currentTimeMillis()
-                                localPrefs.saveAuthSession(
-                                    LocalAuthSession(
-                                        isLoggedIn = true,
-                                        userId = "guest_${username.ifBlank { "user" }}",
-                                        fullName = fullName,
-                                        username = username,
-                                        mobile = mobile,
-                                        securityCode = secCode,
-                                        secretCode = secretCode,
-                                        targetYear = targetYear,
-                                        registeredAtMillis = now
-                                    )
-                                )
-                                onResult(Result.success(Unit))
-                            }
-                        },
-                        onLoginStudent = { identifier, secCode, onResult ->
-                            scope.launch {
-                                val saved: LocalAuthSession = localPrefs.prefsFlow.first().authSession
-                                val ok = saved.username.isNotBlank() &&
-                                    (saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier) &&
-                                    saved.securityCode == secCode
-                                if (ok) {
-                                    localPrefs.saveAuthSession(saved.copy(isLoggedIn = true))
-                                    onResult(Result.success(Unit))
-                                } else {
-                                    onResult(Result.failure(IllegalArgumentException("गलत Username/Mobile या Security Code!")))
-                                }
-                            }
-                        },
-                        onResetSingleCode = { identifier, resetSecurity, knownOther, newCode, onResult ->
-                            scope.launch {
-                                val saved: LocalAuthSession = localPrefs.prefsFlow.first().authSession
-                                val idOk = saved.username.equals(identifier, ignoreCase = true) || saved.mobile == identifier
-                                if (!idOk || newCode.length < 4) {
-                                    onResult(Result.failure(IllegalArgumentException("विवरण जाँचें या कम से कम 4 अक्षर का नया कोड डालें।")))
-                                    return@launch
-                                }
-                                if (resetSecurity) {
-                                    if (knownOther != saved.secretCode) {
-                                        onResult(Result.failure(IllegalArgumentException("गलत Secret Code!")))
-                                    } else {
-                                        localPrefs.updateSessionCodes(newCode, saved.secretCode)
-                                        onResult(Result.success(Unit))
-                                    }
-                                } else {
-                                    if (knownOther != saved.securityCode) {
-                                        onResult(Result.failure(IllegalArgumentException("गलत Security Code!")))
-                                    } else {
-                                        localPrefs.updateSessionCodes(saved.securityCode, newCode)
-                                        onResult(Result.success(Unit))
-                                    }
-                                }
-                            }
-                        },
-                        onSubmitEmergencyRecovery = { _, _, _, onDone ->
-                            onDone("🚨 Recovery विवरण Emergency Box हेतु तैयार किया गया है।")
-                        },
-                        onAdminPinUnlock = { pin ->
-                            val ok = pin.trim().equals("DINU@2027", ignoreCase = true)
-                            if (ok) {
-                                gateAdminUnlocked = true
-                                scope.launch { localPrefs.setAdminUnlocked(true) }
-                            }
-                            ok
-                        },
-                        onAuthSuccess = {}
-                    )
+                    }
+                )
+            } else {
+                key(prefsState.authSession.userId.ifBlank { "admin_guest" }) {
+                    AuthenticatedDinuApp(session = prefsState.authSession)
                 }
             }
-        }
-    } else {
-        key(user.uid) {
-            AuthenticatedDinuApp(user = user, credentialManager = credentialManager)
         }
     }
 }
 
 @Composable
-fun AuthenticatedDinuApp(
-    user: FirebaseUser,
-    credentialManager: CredentialManager
-) {
+fun AuthenticatedDinuApp(session: LocalAuthSession) {
     val context = LocalContext.current
     val appContext = context.applicationContext
+    val localPrefs = remember { UserPreferences(appContext) }
+    val userId = session.userId.ifBlank { "dinu_guest" }
     val clipboard = LocalClipboardManager.current
 
     val vm: DinuViewModel = viewModel(
-        key = user.uid,
+        key = userId,
         factory = viewModelFactory {
             initializer {
-                val dbId = appContext.getString(R.string.firestore_database_id)
-                val firestore = FirebaseFirestore.getInstance(dbId)
                 val localDb = DinuDatabase.getInstance(appContext)
                 DinuViewModel(
-                    firestoreRepo = DinuFirestoreRepository(firestore),
+                    firestoreRepo = DinuFirestoreRepository(appContext, userId),
                     aiRepo = DinuAiRepository(),
                     vaultDao = localDb.vaultDao(),
                     prefs = UserPreferences(appContext),
-                    currentUserId = user.uid,
-                    currentUserName = user.displayName ?: "NEET Aspirant",
-                    currentUserEmail = user.email ?: "",
+                    currentUserId = userId,
+                    currentUserName = session.fullName.ifBlank { session.username.ifBlank { "NEET Aspirant" } },
+                    currentUserEmail = "",
                     blobStorage = PrivateVaultBlobStorage(appContext)
                 )
             }
@@ -511,6 +580,18 @@ fun AuthenticatedDinuApp(
 
     val selectedLibCat by vm.selectedLibraryCategory.collectAsStateWithLifecycle()
     val selectedSubjectFilter by vm.selectedSubjectFilter.collectAsStateWithLifecycle()
+
+    val featureFlags by vm.featureFlags.collectAsStateWithLifecycle()
+    val liveBanner by vm.liveBanner.collectAsStateWithLifecycle()
+    val aiRuntimeConfig by vm.aiRuntimeConfig.collectAsStateWithLifecycle()
+    val smartAccessKeys by vm.smartAccessKeys.collectAsStateWithLifecycle()
+    val crmStudents by vm.crmStudents.collectAsStateWithLifecycle()
+    val adminAuditLogs by vm.adminAuditLogs.collectAsStateWithLifecycle()
+    val workerHealth by vm.workerHealth.collectAsStateWithLifecycle()
+    val supabaseHealthText by vm.supabaseHealthText.collectAsStateWithLifecycle()
+    val secretInboxThreads by vm.secretInboxThreads.collectAsStateWithLifecycle()
+    val analyticsDashboard by vm.analyticsDashboard.collectAsStateWithLifecycle()
+    val availableOtaUpdate by vm.availableOtaUpdate.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -591,6 +672,17 @@ fun AuthenticatedDinuApp(
         quizSession.config.deliveryMode == QuizDeliveryMode.EXAM
     val examDisplaySec = if (quizSession.timerTotalSeconds > 0) quizSession.timerRemainingSeconds else quizSession.elapsedSeconds
     val examTimerLabel = String.format(Locale.US, "%02d:%02d", examDisplaySec / 60, examDisplaySec % 60)
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, isExamModeActive, featureFlags.examLockdownEnabled) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE && isExamModeActive && featureFlags.examLockdownEnabled) {
+                vm.showToast("⚠️ Exam Lockdown Alert: App backgrounding recorded!")
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(toastMsg) {
         val msg = toastMsg
@@ -876,42 +968,98 @@ fun AuthenticatedDinuApp(
                         }
                     }
                 ) { innerPadding ->
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(innerPadding)
                     ) {
-                        when (subScreen) {
-                            SubScreen.NONE -> when (activeTab) {
-                                MainTab.HOME -> HomeScreen(
-                                    profile = profile,
-                                    prefs = prefs,
-                                    isAdmin = isAdminActive,
-                                    dndRemainingSeconds = dndSec,
-                                    onOpenDndModal = { showDndDialog = true },
-                                    onStartRelaxBoost = {
-                                        vm.startCustomPaper(null, 4, "Relax Boost (4 Qs Confidence)")
-                                    },
-                                    onStartRapidMock = {
-                                        vm.startCustomPaper(null, 20, "1-Tap Rapid Mock (20 Qs)")
-                                    },
-                                    onResumeQuiz = {
-                                        vm.startCustomPaper(null, 15, prefs.unfinishedQuizTopic)
-                                    },
-                                    onOpenLiveOmr = {
-                                        vm.startQuizSession(
-                                            "Live NTA OMR (+4/-1)",
-                                            NeetQuestionBank.questions.take(15),
-                                            openOmrSheetInitially = true
-                                        )
-                                    },
-                                    onOpenSubScreen = { screen, cat, subj ->
-                                        vm.openSubScreen(screen, cat, subj)
-                                    },
-                                    onOpenReportModal = {
-                                        reportingQuestion = NeetQuestionBank.questions.first()
-                                    }
+                        if (liveBanner.showBanner && liveBanner.text.isNotBlank()) {
+                            val bannerColor = when (liveBanner.priority) {
+                                BannerPriority.URGENT -> DinuCrimson
+                                BannerPriority.EVENT -> VioletAi
+                                BannerPriority.INFO -> CyanSpark
+                            }
+                            Surface(
+                                color = bannerColor.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, bannerColor.copy(alpha = 0.4f))
+                                    .testTag("live_broadcast_banner")
+                            ) {
+                                Text(
+                                    text = liveBanner.text,
+                                    color = bannerColor,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                                 )
+                            }
+                        }
+
+                        if (featureFlags.emergencyReadOnlyVaultMode && !isAdminActive) {
+                            Surface(
+                                color = GoldShield.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, GoldShield.copy(alpha = 0.4f))
+                            ) {
+                                Text(
+                                    text = "🛡️ Emergency Read-Only Vault Mode Active — Offline Room Vault & Saved Notes ready",
+                                    color = GoldShield,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            when (subScreen) {
+                                SubScreen.NONE -> when (activeTab) {
+                                    MainTab.HOME -> HomeScreen(
+                                        profile = profile,
+                                        prefs = prefs,
+                                        isAdmin = isAdminActive,
+                                        dndRemainingSeconds = dndSec,
+                                        whatsappChannelUrl = appConfig?.whatsappChannelUrl?.ifBlank { "https://whatsapp.com/channel/" }
+                                            ?: "https://whatsapp.com/channel/",
+                                        analyticsDashboard = analyticsDashboard,
+                                        onDrillWeakConcept = { concept ->
+                                            val subj = NeetSubject.entries.firstOrNull { it.label == concept.subject }
+                                            vm.startConfiguredQuiz(
+                                                QuizSetupConfig(
+                                                    subject = subj,
+                                                    chapter = concept.chapter,
+                                                    count = 15
+                                                )
+                                            )
+                                        },
+                                        onOpenDndModal = { showDndDialog = true },
+                                        onStartRelaxBoost = {
+                                            vm.startCustomPaper(null, 4, "Relax Boost (4 Qs Confidence)")
+                                        },
+                                        onStartRapidMock = {
+                                            vm.startCustomPaper(null, 20, "1-Tap Rapid Mock (20 Qs)")
+                                        },
+                                        onResumeQuiz = {
+                                            vm.startCustomPaper(null, 15, prefs.unfinishedQuizTopic)
+                                        },
+                                        onOpenLiveOmr = {
+                                            vm.startQuizSession(
+                                                "Live NTA OMR (+4/-1)",
+                                                NeetQuestionBank.questions.take(15),
+                                                openOmrSheetInitially = true
+                                            )
+                                        },
+                                        onOpenSubScreen = { screen, cat, subj ->
+                                            vm.openSubScreen(screen, cat, subj)
+                                        },
+                                        onOpenReportModal = {
+                                            reportingQuestion = NeetQuestionBank.questions.first()
+                                        }
+                                    )
 
                                 MainTab.PRACTICE -> PracticeScreen(
                                     isAdmin = isAdminActive,
@@ -960,86 +1108,125 @@ fun AuthenticatedDinuApp(
                                     }
                                 )
 
-                                MainTab.ARENA -> ArenaScreen(
-                                    profile = profile,
-                                    squads = squads,
-                                    waitingDuels = waitingDuels,
-                                    myDuels = myDuels,
-                                    computeSolo = { s, e -> vm.computeSoloLeaderboard(s, e) },
-                                    computeSquad = { s, e -> vm.computeSquadLeaderboard(s, e) },
-                                    onOpenShieldRules = { showShieldDialog = true },
-                                    onCreateSquad = { vm.createSquad(it) },
-                                    onJoinSquad = { vm.joinSquad(it) },
-                                    onCreateDuel = { vm.createDuel(it) },
-                                    onJoinDuel = { vm.joinDuel(it) },
-                                    onStartSundayMegaCbt = {
-                                        vm.startCustomPaper(null, 25, "Sunday All-India Live CBT")
-                                    }
-                                )
+                                MainTab.ARENA -> if (!featureFlags.arenaEnabled && !isAdminActive) {
+                                    FeatureDisabledGate(
+                                        title = "Arena Duels Paused by Admin",
+                                        message = "Admin has temporarily paused 1v1 Arena Duels and Live Leaderboards.",
+                                        onGoVault = { vm.openSubScreen(SubScreen.PRO_VAULT) },
+                                        onGoHome = { vm.navigateHome() }
+                                    )
+                                } else {
+                                    ArenaScreen(
+                                        profile = profile,
+                                        squads = squads,
+                                        waitingDuels = waitingDuels,
+                                        myDuels = myDuels,
+                                        computeSolo = { s, e -> vm.computeSoloLeaderboard(s, e) },
+                                        computeSquad = { s, e -> vm.computeSquadLeaderboard(s, e) },
+                                        onOpenShieldRules = { showShieldDialog = true },
+                                        onCreateSquad = { vm.createSquad(it) },
+                                        onJoinSquad = { vm.joinSquad(it) },
+                                        onCreateDuel = { vm.createDuel(it) },
+                                        onJoinDuel = { vm.joinDuel(it) },
+                                        onStartSundayMegaCbt = {
+                                            vm.startCustomPaper(null, 25, "Sunday All-India Live CBT")
+                                        }
+                                    )
+                                }
 
-                                MainTab.SECRET_CHAT -> SecretChatScreen(
-                                    currentUserId = user.uid,
+                                MainTab.SECRET_CHAT -> if (!featureFlags.secretChatEnabled && !isAdminActive) {
+                                    FeatureDisabledGate(
+                                        title = "Secret Chat Paused by Admin",
+                                        message = "Admin has temporarily paused Community & Secret Chat rooms. Use your offline Personal Vault.",
+                                        onGoVault = { vm.openSubScreen(SubScreen.PRO_VAULT) },
+                                        onGoHome = { vm.navigateHome() }
+                                    )
+                                } else {
+                                    val effectiveCommunitySettings = if (!isAdminActive && (
+                                            !featureFlags.communityChatEnabled ||
+                                                featureFlags.emergencyReadOnlyVaultMode ||
+                                                (featureFlags.communityMinCreditsRequired > 0 && dailyCreditsRemaining < featureFlags.communityMinCreditsRequired)
+                                            )
+                                    ) {
+                                        communitySettings.copy(isLocked = true)
+                                    } else {
+                                        communitySettings
+                                    }
+                                    SecretChatScreen(
+                                        currentUserId = userId,
+                                        isAdmin = isAdminActive,
+                                        onlineCount = 142 + (squads.sumOf { it.memberUids.size }),
+                                        blockedUsers = prefs.blockedUserIds,
+                                        hiddenMessageIds = prefs.hiddenMessageIds,
+                                        dailyCreditsRemaining = dailyCreditsRemaining,
+                                        communitySettings = effectiveCommunitySettings,
+                                        communityMessages = communityMsgs,
+                                        mySecretRooms = mySecretRooms,
+                                        secretInboxThreads = secretInboxThreads,
+                                        pomodoroPods = pomodoroPods,
+                                        privateVaultRefs = privateVaultRefs,
+                                        onSaveToPrivateVault = { src, refId, title, content, expl, tags ->
+                                            vm.toggleOrSaveToPrivateVault(
+                                                sourceType = src,
+                                                sourceRefId = refId,
+                                                title = title,
+                                                content = content,
+                                                explanation = expl,
+                                                tags = tags
+                                            )
+                                        },
+                                        onSendCommunityMessage = { vm.sendCommunityMessage(it) },
+                                        onSendCommunityAdvanced = { txt, reply, mType, mime, bytes, pSec ->
+                                            vm.sendCommunityMessageAdvanced(txt, reply, mType, mime, bytes, pSec)
+                                        },
+                                        onRetryCommunityMessage = { vm.retryCommunityMessage(it) },
+                                        onToggleCommunityLike = { vm.toggleCommunityLike(it) },
+                                        onReportCommunityMessage = { vm.reportCommunityMessage(it) },
+                                        onHideCommunityForMe = { vm.hideMessageForMe(it) },
+                                        onDeleteCommunityForEveryone = { vm.deleteCommunityMessageForEveryone(it) },
+                                        onAdminPinCommunityMessage = { id, pin -> vm.adminPinCommunityMessage(id, pin) },
+                                        onAdminBlockCommunityUser = { uid, block -> vm.adminBlockCommunityUser(uid, block) },
+                                        onAdminUpdateCommunitySettings = { cfg -> vm.adminUpdateCommunitySettings(cfg) },
+                                        onCreateSecretRoom = { title, mode -> vm.createSecretRoom(title, mode) },
+                                        onJoinSecretRoom = { vm.joinSecretRoom(it) },
+                                        onStartByUsernameAndCode = { uname, code ->
+                                            vm.startOneOnOneByUsernameAndSecretCode(uname, code)
+                                        },
+                                        onUnblockUser = { vm.unblockUser(it) },
+                                        onOpenSecretRoom = { vm.openSecretRoom(it) },
+                                        onShowToast = { vm.showToast(it) }
+                                    )
+                                }
+                            }
+
+                            SubScreen.THREE_D_LIBRARY -> if (!featureFlags.threeDLabsEnabled && !isAdminActive) {
+                                FeatureDisabledGate(
+                                    title = "3D & Interactive Labs Paused",
+                                    message = "Admin has temporarily paused the 3D Biology/Chemistry Labs.",
+                                    onGoVault = { vm.openSubScreen(SubScreen.PRO_VAULT) },
+                                    onGoHome = { vm.navigateHome() }
+                                )
+                            } else {
+                                VisualLab3DScreen(
                                     isAdmin = isAdminActive,
-                                    onlineCount = 142 + (squads.sumOf { it.memberUids.size }),
-                                    blockedUsers = prefs.blockedUserIds,
-                                    hiddenMessageIds = prefs.hiddenMessageIds,
-                                    dailyCreditsRemaining = dailyCreditsRemaining,
-                                    communitySettings = communitySettings,
-                                    communityMessages = communityMsgs,
-                                    mySecretRooms = mySecretRooms,
-                                    pomodoroPods = pomodoroPods,
                                     privateVaultRefs = privateVaultRefs,
-                                    onSaveToPrivateVault = { src, refId, title, content, expl, tags ->
+                                    onSave3DToPrivateVault = { item3d ->
                                         vm.toggleOrSaveToPrivateVault(
-                                            sourceType = src,
-                                            sourceRefId = refId,
-                                            title = title,
-                                            content = content,
-                                            explanation = expl,
-                                            tags = tags
+                                            sourceType = "3D Model",
+                                            sourceRefId = "3d_${item3d.id}",
+                                            title = item3d.title,
+                                            content = item3d.descriptionHindi,
+                                            explanation = "${item3d.ncertRef} • ${item3d.sourceType.label}",
+                                            tags = "${item3d.subjectName}, ${item3d.chapterName}, ${item3d.topicName}, 3D Library"
                                         )
                                     },
-                                    onSendCommunityMessage = { vm.sendCommunityMessage(it) },
-                                    onSendCommunityAdvanced = { txt, reply, mType, mime, bytes, pSec ->
-                                        vm.sendCommunityMessageAdvanced(txt, reply, mType, mime, bytes, pSec)
+                                    onGenerateAi3DModel = { subj, chap, topic, pmt, cb ->
+                                        vm.generateAi3DModelAsset(subj, chap, topic, pmt, cb)
                                     },
-                                    onToggleCommunityLike = { vm.toggleCommunityLike(it) },
-                                    onReportCommunityMessage = { vm.reportCommunityMessage(it) },
-                                    onHideCommunityForMe = { vm.hideMessageForMe(it) },
-                                    onDeleteCommunityForEveryone = { vm.deleteCommunityMessageForEveryone(it) },
-                                    onAdminPinCommunityMessage = { id, pin -> vm.adminPinCommunityMessage(id, pin) },
-                                    onAdminBlockCommunityUser = { uid, block -> vm.adminBlockCommunityUser(uid, block) },
-                                    onAdminUpdateCommunitySettings = { cfg -> vm.adminUpdateCommunitySettings(cfg) },
-                                    onCreateSecretRoom = { title, mode -> vm.createSecretRoom(title, mode) },
-                                    onJoinSecretRoom = { vm.joinSecretRoom(it) },
-                                    onStartByUsernameAndCode = { uname, code ->
-                                        vm.startOneOnOneByUsernameAndSecretCode(uname, code)
-                                    },
-                                    onUnblockUser = { vm.unblockUser(it) },
-                                    onOpenSecretRoom = { vm.openSecretRoom(it) },
+                                    onBackHome = { vm.navigateHome() },
                                     onShowToast = { vm.showToast(it) }
                                 )
                             }
-
-                            SubScreen.THREE_D_LIBRARY -> VisualLab3DScreen(
-                                isAdmin = isAdminActive,
-                                privateVaultRefs = privateVaultRefs,
-                                onSave3DToPrivateVault = { item3d ->
-                                    vm.toggleOrSaveToPrivateVault(
-                                        sourceType = "3D Model",
-                                        sourceRefId = "3d_${item3d.id}",
-                                        title = item3d.title,
-                                        content = item3d.descriptionHindi,
-                                        explanation = "${item3d.ncertRef} • ${item3d.sourceType.label}",
-                                        tags = "${item3d.subjectName}, ${item3d.chapterName}, ${item3d.topicName}, 3D Library"
-                                    )
-                                },
-                                onGenerateAi3DModel = { subj, chap, topic, pmt, cb ->
-                                    vm.generateAi3DModelAsset(subj, chap, topic, pmt, cb)
-                                },
-                                onBackHome = { vm.navigateHome() },
-                                onShowToast = { vm.showToast(it) }
-                            )
 
                             SubScreen.QUIZ_OMR -> QuizOmrScreen(
                                 session = quizSession,
@@ -1235,25 +1422,34 @@ fun AuthenticatedDinuApp(
                                 onShowMessage = { msg -> vm.showToast(msg) }
                             )
 
-                            SubScreen.VISUAL_LAB -> VisualLab3DScreen(
-                                isAdmin = isAdminActive,
-                                privateVaultRefs = privateVaultRefs,
-                                onSave3DToPrivateVault = { item3d ->
-                                    vm.toggleOrSaveToPrivateVault(
-                                        sourceType = "3D Model",
-                                        sourceRefId = "3d_${item3d.id}",
-                                        title = item3d.title,
-                                        content = item3d.descriptionHindi,
-                                        explanation = "${item3d.ncertRef} • ${item3d.sourceType.label}",
-                                        tags = "${item3d.subjectName}, ${item3d.chapterName}, ${item3d.topicName}, 3D Library"
-                                    )
-                                },
-                                onGenerateAi3DModel = { subj, chap, topic, pmt, cb ->
-                                    vm.generateAi3DModelAsset(subj, chap, topic, pmt, cb)
-                                },
-                                onBackHome = { vm.navigateHome() },
-                                onShowToast = { vm.showToast(it) }
-                            )
+                            SubScreen.VISUAL_LAB -> if (!featureFlags.threeDLabsEnabled && !isAdminActive) {
+                                FeatureDisabledGate(
+                                    title = "3D Visual Lab Paused",
+                                    message = "Admin has temporarily paused the 3D Visual Lab.",
+                                    onGoVault = { vm.openSubScreen(SubScreen.PRO_VAULT) },
+                                    onGoHome = { vm.navigateHome() }
+                                )
+                            } else {
+                                VisualLab3DScreen(
+                                    isAdmin = isAdminActive,
+                                    privateVaultRefs = privateVaultRefs,
+                                    onSave3DToPrivateVault = { item3d ->
+                                        vm.toggleOrSaveToPrivateVault(
+                                            sourceType = "3D Model",
+                                            sourceRefId = "3d_${item3d.id}",
+                                            title = item3d.title,
+                                            content = item3d.descriptionHindi,
+                                            explanation = "${item3d.ncertRef} • ${item3d.sourceType.label}",
+                                            tags = "${item3d.subjectName}, ${item3d.chapterName}, ${item3d.topicName}, 3D Library"
+                                        )
+                                    },
+                                    onGenerateAi3DModel = { subj, chap, topic, pmt, cb ->
+                                        vm.generateAi3DModelAsset(subj, chap, topic, pmt, cb)
+                                    },
+                                    onBackHome = { vm.navigateHome() },
+                                    onShowToast = { vm.showToast(it) }
+                                )
+                            }
 
                             SubScreen.STEALTH_NCERT -> StealthNcertReaderScreen(
                                 onExitStealth = { vm.navigateBackOneStep() }
@@ -1264,7 +1460,7 @@ fun AuthenticatedDinuApp(
                                 if (room != null) {
                                     SecretRoomDetailScreen(
                                         room = room,
-                                        currentUserId = user.uid,
+                                        currentUserId = userId,
                                         hiddenMessageIds = prefs.hiddenMessageIds,
                                         blockedUsers = prefs.blockedUserIds,
                                         messages = secretMsgs,
@@ -1303,8 +1499,38 @@ fun AuthenticatedDinuApp(
                                 subAdminPermissions = subAdminPermissions,
                                 subAdmins = subAdmins,
                                 publishedModulesCount = publishedModules.size,
+                                crmStudents = crmStudents,
+                                adminAuditLogs = adminAuditLogs,
+                                smartAccessKeys = smartAccessKeys,
+                                featureFlags = featureFlags,
+                                liveBanner = liveBanner,
+                                aiRuntimeConfig = aiRuntimeConfig,
+                                appPrefs = prefs,
+                                workerHealth = workerHealth,
+                                supabaseHealthText = supabaseHealthText,
+                                onSyncCrmNow = { vm.syncCrmNow() },
+                                onSaveUnifiedStudent = { updated, act, det -> vm.adminSaveUnifiedStudentAction(updated, act, det) },
+                                onBulkModeration = { ids, mode -> vm.adminBulkModeration(ids, mode) },
+                                buildPreviewSnapshot = { vm.buildStudentPreviewSnapshot(it) },
+                                onDeployLiveLockConfig = { m, sch, s, e, h, msg, wa, ch ->
+                                    vm.adminDeployLiveLockConfig(m, sch, s, e, h, msg, wa, ch)
+                                },
+                                onCreateSmartAccessKey = { k, lim, maxU, exp ->
+                                    vm.adminCreateSmartAccessKey(k, lim, maxU, exp)
+                                },
+                                onRevokeSmartAccessKey = { vm.adminRevokeSmartAccessKey(it) },
+                                onDeployFeatureFlagsAndBanner = { fl, bn ->
+                                    vm.adminDeployFeatureFlagsAndBanner(fl, bn)
+                                },
+                                onForceClientSync = { vm.triggerSyncPulse() },
+                                onSaveAiRuntimeConfig = { vm.saveAiRuntimeConfigAction(it) },
+                                onSaveCloudCredentials = { w, su, sk -> vm.saveCloudHubCredentials(w, su, sk) },
+                                onTestAiNow = { cb -> vm.testAiConnectionAction(cb) },
+                                onTestCloudHealth = { vm.testCloudHealthAction() },
+                                onShowToast = { vm.showToast(it) },
                                 onUpdateSubAdminPermissions = { vm.updateSubAdminPermissions(it) },
                                 onEditUserCodes = { uid, s1, s2 -> vm.adminEditUserCodes(uid, s1, s2) },
+                                onResolveTicket = { vm.adminResolveTicket(it) },
                                 onDeleteTicket = { vm.adminDeleteTicket(it) },
                                 onResolveReportWithBounty = { rId, uid -> vm.adminResolveReport(rId, uid) },
                                 onDeleteReport = { vm.adminDeleteReport(it) },
@@ -1488,12 +1714,50 @@ fun AuthenticatedDinuApp(
                                 }
                             )
 
-                            SubScreen.TRAP_HUNTER -> {}
+                            SubScreen.TRAP_HUNTER -> TrapHunterLauncherScreen(
+                                isLoadingAi = aiQuizLoading,
+                                onStartTrapDrill = { subj, count ->
+                                    val pool = NeetQuestionBank.questions.filter { q ->
+                                        q.isTrapQuestion && (subj == null || q.subject == subj)
+                                    }.ifEmpty {
+                                        NeetQuestionBank.questions.filter { subj == null || it.subject == subj }
+                                    }
+                                    vm.startQuizSession(
+                                        title = "${subj?.label ?: "All NEET"} Trap Hunter ($count Qs)",
+                                        questions = pool.take(count),
+                                        config = QuizSetupConfig(
+                                            subject = subj,
+                                            count = count,
+                                            difficulty = QuizDifficulty.ULTRA,
+                                            basis = QuestionBasis.NUMERICAL_TRAP
+                                        )
+                                    )
+                                },
+                                onGenerateAiTraps = { subj, count ->
+                                    vm.generateFromQuizSetup(
+                                        QuizSetupConfig(
+                                            subject = subj,
+                                            chapter = "NCERT Trap & Assertion-Reason",
+                                            count = count,
+                                            difficulty = QuizDifficulty.ULTRA,
+                                            basis = QuestionBasis.NUMERICAL_TRAP,
+                                            selectedPatterns = setOf("Assertion-Reason", "Incorrect Statement", "Except / Not True")
+                                        ),
+                                        startAttemptImmediately = true
+                                    )
+                                },
+                                onOpenNcertDecoder = { vm.openSubScreen(SubScreen.NCERT_DECODER) },
+                                onOpenMistakeNotebook = { vm.openSubScreen(SubScreen.MISTAKE_NOTEBOOK) }
+                            )
+                            }
                         }
                     }
                 }
 
-                if (subScreen != SubScreen.QUIZ_OMR && subScreen != SubScreen.SECRET_ROOM_DETAIL) {
+                if (subScreen != SubScreen.QUIZ_OMR &&
+                    subScreen != SubScreen.SECRET_ROOM_DETAIL &&
+                    (isAdminActive || (featureFlags.floatingDinuAiEnabled && !featureFlags.emergencyReadOnlyVaultMode))
+                ) {
                     FloatingActionButton(
                         onClick = { showDinuAiSheet = true },
                         shape = CircleShape,
@@ -1542,12 +1806,15 @@ fun AuthenticatedDinuApp(
                 )
 
                 val cfg = appConfig
-                val lockActive = cfg != null && cfg.lockMode != "NONE" && !isAdminActive &&
-                    prefs.unlockedAccessKey != cfg.activeAccessKey
-                if (lockActive && cfg != null) {
+                val lockActive = vm.isAppLockedForCurrentUser(cfg, prefs)
+                if (lockActive) {
                     AppLockGateOverlay(
-                        lockMode = cfg.lockMode,
-                        announcement = cfg.announcement,
+                        lockMode = cfg?.lockMode ?: prefs.cachedLockMode,
+                        announcement = cfg?.lockMessage?.ifBlank { cfg.announcement } ?: prefs.cachedLockAnnouncement,
+                        lockHeadline = cfg?.lockHeadline ?: "DINU NEET 2027 • Access Lock",
+                        lockEndEpochMillis = if (cfg?.scheduledLockEnabled == true) cfg.lockEndEpochMillis else 0L,
+                        whatsappAdminNumber = cfg?.whatsappAdminNumber ?: "",
+                        whatsappChannelUrl = cfg?.whatsappChannelUrl ?: "https://whatsapp.com/channel/",
                         onVerifyKey = { vm.unlockAppWithKey(it) }
                     )
                 }
@@ -1640,6 +1907,7 @@ fun AuthenticatedDinuApp(
                 profile = profile,
                 security = security,
                 prefs = prefs,
+                whatsappAdminNumber = appConfig?.whatsappAdminNumber.orEmpty(),
                 onToggleWatermark = { vm.setWatermark(it) },
                 onUpdateCodes = { mob, s1, s2, ver, target ->
                     vm.updateCodesWithVerification(mob, s1, s2, ver, target)
@@ -1647,7 +1915,9 @@ fun AuthenticatedDinuApp(
                 onSendEmergencyTicket = { vm.sendToEmergencyBox(it) },
                 onSignOut = {
                     showProfileDialog = false
-                    signOutUser(credentialManager, scope)
+                    scope.launch {
+                        localPrefs.saveAuthSession(LocalAuthSession())
+                    }
                 },
                 onDismiss = { showProfileDialog = false }
             )
@@ -1755,25 +2025,117 @@ fun AuthenticatedDinuApp(
         }
 
         if (showBackupDialog) {
+            var importSummaryText by remember { mutableStateOf<String?>(null) }
+            val exportBackupJsonLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.CreateDocument("application/json")
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    scope.launch {
+                        runCatching {
+                            val json = vm.buildFullBackupJson()
+                            context.contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(json.toByteArray(Charsets.UTF_8))
+                            }
+                        }.onSuccess {
+                            importSummaryText = "✅ Full v2 Backup JSON saved safely!"
+                            vm.showToast("✅ Full JSON Backup Exported!")
+                        }.onFailure { err ->
+                            importSummaryText = "❌ Export error: ${err.localizedMessage}"
+                        }
+                    }
+                }
+            }
+            val exportEnvLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.CreateDocument("text/plain")
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    runCatching {
+                        val env = vm.buildSafeEnvTemplate()
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(env.toByteArray(Charsets.UTF_8))
+                        }
+                    }.onSuccess {
+                        importSummaryText = "✅ Safe .env template exported (zero secrets exposed)."
+                        vm.showToast("✅ .env Template Exported!")
+                    }.onFailure { err ->
+                        importSummaryText = "❌ .env export error: ${err.localizedMessage}"
+                    }
+                }
+            }
+            val importBackupLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocument()
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    }.onSuccess { rawText ->
+                        vm.importBackupOrEnvContent(rawText) { result ->
+                            result.onSuccess { summary ->
+                                importSummaryText = "✅ ${summary.toSummaryMessage()}"
+                            }.onFailure { err ->
+                                importSummaryText = "❌ Import failed: ${err.localizedMessage}"
+                            }
+                        }
+                    }.onFailure { err ->
+                        importSummaryText = "❌ File read error: ${err.localizedMessage}"
+                    }
+                }
+            }
+
             val backupPayload = buildString {
                 append("DINU_NEET_2027_BACKUP\n")
                 append("User: @${profile?.username ?: "aspirant"} (${tier.title})\n")
                 append("Streak: ${profile?.streakDays ?: 1}d | Points: ${profile?.totalPoints ?: 0}\n")
-                append("Folders: ${folders.size} | Vault Entries: ${vaultEntries.size}\n")
+                append("Folders: ${folders.size} | Vault Entries: ${privateVaultItems.size + vaultEntries.size}\n")
                 append("Saved DINU AI Answers: ${savedAi.size}\n")
                 append("Mistakes: ${mistakes.size} | FSRS Cards: ${fsrsCards.size}\n")
                 append("Pending Offline Sync Queue: ${syncOutbox.size}")
             }
             AlertDialog(
                 onDismissRequest = { showBackupDialog = false },
-                title = { Text("💾 Study Data & Local Vault Backup") },
+                title = { Text("💾 Study Data & Local-First Backup") },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
-                            "Offline Phone Storage keeps all your Vault notes, DINU AI answers, FSRS deck, and Secret Chat archives safe even in Flight Mode.",
+                            "Export your full Room Vault, DINU AI answers, FSRS deck & settings as v2 JSON or restore/merge from a backup or .env file without duplicating existing items.",
                             style = MaterialTheme.typography.bodySmall
                         )
                         Text(backupPayload, style = MaterialTheme.typography.labelMedium)
+                        if (importSummaryText != null) {
+                            Surface(
+                                color = EmeraldRank.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    importSummaryText!!,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmeraldRank,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = { exportBackupJsonLauncher.launch("dinu_neet_backup_v2.json") },
+                            modifier = Modifier.fillMaxWidth().height(46.dp).testTag("backup_export_json_btn")
+                        ) {
+                            Icon(Icons.Filled.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Export Full Backup (.json)")
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { importBackupLauncher.launch(arrayOf("application/json", "text/plain", "text/*")) },
+                                modifier = Modifier.weight(1f).height(46.dp).testTag("backup_import_merge_btn")
+                            ) { Text("Import / Merge") }
+                            OutlinedButton(
+                                onClick = { exportEnvLauncher.launch("dinu.env") },
+                                modifier = Modifier.weight(1f).height(46.dp).testTag("backup_export_env_btn")
+                            ) { Text("Export .env") }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 onClick = {
@@ -1784,7 +2146,7 @@ fun AuthenticatedDinuApp(
                             ) {
                                 Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Copy Summary")
+                                Text("Copy")
                             }
                             Button(
                                 onClick = {
@@ -1851,8 +2213,10 @@ fun AuthenticatedDinuApp(
                         ) { Text("💡 Open Suggestion / Report Box") }
                         OutlinedButton(
                             onClick = {
+                                val chUrl = appConfig?.whatsappChannelUrl?.ifBlank { "https://whatsapp.com/channel/" }
+                                    ?: "https://whatsapp.com/channel/"
                                 runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://whatsapp.com/channel/")))
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(chUrl)))
                                 }
                             },
                             modifier = Modifier.fillMaxWidth()
@@ -1865,7 +2229,7 @@ fun AuthenticatedDinuApp(
 
         if (showDiagnosticDialog) {
             DiagnosticInspectorDialog(
-                userId = user.uid,
+                userId = userId,
                 vaultCount = vaultEntries.size,
                 fsrsCount = fsrsCards.size,
                 mistakeCount = mistakes.size,
@@ -1886,6 +2250,88 @@ fun AuthenticatedDinuApp(
                 onStartSprintQuiz = { vm.startCustomPaper(null, 20, "45-Min Booster Rapid Drill") },
                 onDismiss = { showBooster45mDialog = false }
             )
+        }
+
+        val otaRelease = availableOtaUpdate
+        if (otaRelease != null) {
+            AlertDialog(
+                onDismissRequest = { if (!otaRelease.isMandatory) vm.dismissOtaUpdate() },
+                title = { Text("🚀 New App Update v${otaRelease.latestVersionName}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            otaRelease.releaseNotesHindi,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (otaRelease.isMandatory) {
+                            Text(
+                                "यह एक Mandatory Security/Feature Update है।",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = DinuCrimson
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            if (otaRelease.downloadUrl.isNotBlank()) {
+                                vm.launchOtaDownload(context, otaRelease.downloadUrl)
+                            } else {
+                                vm.showToast("Update URL जल्द ही Admin द्वारा उपलब्ध होगा।")
+                            }
+                            if (!otaRelease.isMandatory) vm.dismissOtaUpdate()
+                        }
+                    ) { Text("Update Now") }
+                },
+                dismissButton = if (!otaRelease.isMandatory) {
+                    {
+                        TextButton(onClick = { vm.dismissOtaUpdate() }) { Text("Later") }
+                    }
+                } else null
+            )
+        }
+    }
+}
+
+@Composable
+private fun FeatureDisabledGate(
+    title: String,
+    message: String,
+    onGoVault: () -> Unit,
+    onGoHome: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, GoldShield.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(Icons.Filled.Lock, contentDescription = null, tint = GoldShield, modifier = Modifier.size(40.dp))
+                Text(title, style = MaterialTheme.typography.titleMedium, color = GoldShield)
+                Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = onGoHome, modifier = Modifier.weight(1f).height(46.dp)) {
+                        Text("Home")
+                    }
+                    Button(onClick = onGoVault, modifier = Modifier.weight(1f).height(46.dp)) {
+                        Text("Personal Vault")
+                    }
+                }
+            }
         }
     }
 }

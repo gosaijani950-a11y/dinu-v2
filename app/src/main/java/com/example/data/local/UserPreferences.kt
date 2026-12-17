@@ -11,8 +11,13 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.AiRuntimeConfig
+import com.example.data.model.FeatureFlagsConfig
+import com.example.data.model.LiveBannerConfig
+import com.example.data.model.SmartAccessKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private val Context.dinuPrefs: DataStore<Preferences> by preferencesDataStore(name = "dinu_prefs")
 
@@ -54,8 +59,37 @@ data class AppPrefsState(
     val authSession: LocalAuthSession = LocalAuthSession(),
     val dailyMediaCreditsUsed: Int = 0,
     val dailyMediaCreditsDate: String = "",
-    val lastSyncedModuleVersion: Int = 0
-)
+    val lastSyncedModuleVersion: Int = 0,
+    // Admin Cloud/AI Config, Feature Kill-Switches, Live Banner, Lock Timing, Unread Map
+    val aiRuntimeConfigJson: String = "",
+    val featureFlagsJson: String = "",
+    val liveBannerJson: String = "",
+    val smartAccessKeysJson: String = "",
+    val secretRoomLastReadJson: String = "{}",
+    val workerUrlOverride: String = "",
+    val supabaseUrlOverride: String = "",
+    val supabaseAnonKeyOverride: String = "",
+    val lastBackupExportMillis: Long = 0L,
+    val lastBackupImportMillis: Long = 0L
+) {
+    val aiRuntimeConfig: AiRuntimeConfig
+        get() = AiRuntimeConfig.fromJsonString(aiRuntimeConfigJson)
+
+    val featureFlags: FeatureFlagsConfig
+        get() = FeatureFlagsConfig.fromJsonString(featureFlagsJson)
+
+    val liveBanner: LiveBannerConfig
+        get() = LiveBannerConfig.fromJsonString(liveBannerJson)
+
+    val smartAccessKeys: List<SmartAccessKey>
+        get() = SmartAccessKey.decodeList(smartAccessKeysJson)
+
+    val secretRoomLastReadMap: Map<String, Long>
+        get() = runCatching {
+            val o = JSONObject(secretRoomLastReadJson.ifBlank { "{}" })
+            o.keys().asSequence().associateWith { k -> o.optLong(k, 0L) }
+        }.getOrDefault(emptyMap())
+}
 
 class UserPreferences(private val context: Context) {
     private object Keys {
@@ -96,6 +130,18 @@ class UserPreferences(private val context: Context) {
         val MEDIA_CREDITS_USED = intPreferencesKey("media_credits_used")
         val MEDIA_CREDITS_DATE = stringPreferencesKey("media_credits_date")
         val LAST_SYNCED_VERSION = intPreferencesKey("last_synced_module_version")
+
+        // Runtime AI, Feature Flags, Banner, Smart Keys, Cloud Hub Overrides, Read Watermarks
+        val AI_RUNTIME_CONFIG_JSON = stringPreferencesKey("ai_runtime_config_json")
+        val FEATURE_FLAGS_JSON = stringPreferencesKey("feature_flags_json")
+        val LIVE_BANNER_JSON = stringPreferencesKey("live_banner_json")
+        val SMART_ACCESS_KEYS_JSON = stringPreferencesKey("smart_access_keys_json")
+        val SECRET_ROOM_LAST_READ_JSON = stringPreferencesKey("secret_room_last_read_json")
+        val WORKER_URL_OVERRIDE = stringPreferencesKey("worker_url_override")
+        val SUPABASE_URL_OVERRIDE = stringPreferencesKey("supabase_url_override")
+        val SUPABASE_ANON_KEY_OVERRIDE = stringPreferencesKey("supabase_anon_key_override")
+        val LAST_BACKUP_EXPORT_MILLIS = longPreferencesKey("last_backup_export_millis")
+        val LAST_BACKUP_IMPORT_MILLIS = longPreferencesKey("last_backup_import_millis")
     }
 
     val prefsFlow: Flow<AppPrefsState> = context.dinuPrefs.data.map { p ->
@@ -135,7 +181,17 @@ class UserPreferences(private val context: Context) {
             ),
             dailyMediaCreditsUsed = p[Keys.MEDIA_CREDITS_USED] ?: 0,
             dailyMediaCreditsDate = p[Keys.MEDIA_CREDITS_DATE] ?: "",
-            lastSyncedModuleVersion = p[Keys.LAST_SYNCED_VERSION] ?: 0
+            lastSyncedModuleVersion = p[Keys.LAST_SYNCED_VERSION] ?: 0,
+            aiRuntimeConfigJson = p[Keys.AI_RUNTIME_CONFIG_JSON] ?: "",
+            featureFlagsJson = p[Keys.FEATURE_FLAGS_JSON] ?: "",
+            liveBannerJson = p[Keys.LIVE_BANNER_JSON] ?: "",
+            smartAccessKeysJson = p[Keys.SMART_ACCESS_KEYS_JSON] ?: "",
+            secretRoomLastReadJson = p[Keys.SECRET_ROOM_LAST_READ_JSON] ?: "{}",
+            workerUrlOverride = p[Keys.WORKER_URL_OVERRIDE] ?: "",
+            supabaseUrlOverride = p[Keys.SUPABASE_URL_OVERRIDE] ?: "",
+            supabaseAnonKeyOverride = p[Keys.SUPABASE_ANON_KEY_OVERRIDE] ?: "",
+            lastBackupExportMillis = p[Keys.LAST_BACKUP_EXPORT_MILLIS] ?: 0L,
+            lastBackupImportMillis = p[Keys.LAST_BACKUP_IMPORT_MILLIS] ?: 0L
         )
     }
 
@@ -195,7 +251,14 @@ class UserPreferences(private val context: Context) {
     suspend fun addStudyMinutes(delta: Int) {
         context.dinuPrefs.edit {
             val cur = it[Keys.DAILY_MINUTES] ?: 31
-            it[Keys.DAILY_MINUTES] = (cur + delta).coerceAtMost(360)
+            it[Keys.DAILY_MINUTES] = (cur + delta).coerceAtMost(720)
+        }
+    }
+
+    suspend fun setDailyTargetAndMinutes(dailyMinutes: Int, dailyTarget: Int) {
+        context.dinuPrefs.edit {
+            it[Keys.DAILY_MINUTES] = dailyMinutes.coerceIn(0, 720)
+            it[Keys.DAILY_TARGET] = dailyTarget.coerceIn(15, 720)
         }
     }
 
@@ -288,5 +351,52 @@ class UserPreferences(private val context: Context) {
 
     suspend fun saveLastSyncedModuleVersion(version: Int) {
         context.dinuPrefs.edit { it[Keys.LAST_SYNCED_VERSION] = version }
+    }
+
+    suspend fun saveAiRuntimeConfig(config: AiRuntimeConfig) {
+        context.dinuPrefs.edit { it[Keys.AI_RUNTIME_CONFIG_JSON] = config.toJsonString() }
+    }
+
+    suspend fun saveFeatureFlags(flags: FeatureFlagsConfig) {
+        context.dinuPrefs.edit { it[Keys.FEATURE_FLAGS_JSON] = flags.toJsonString() }
+    }
+
+    suspend fun saveLiveBanner(banner: LiveBannerConfig) {
+        context.dinuPrefs.edit { it[Keys.LIVE_BANNER_JSON] = banner.toJsonString() }
+    }
+
+    suspend fun saveSmartAccessKeys(keys: List<SmartAccessKey>) {
+        context.dinuPrefs.edit { it[Keys.SMART_ACCESS_KEYS_JSON] = SmartAccessKey.encodeList(keys) }
+    }
+
+    suspend fun markSecretRoomRead(roomId: String, timestampMillis: Long = System.currentTimeMillis()) {
+        if (roomId.isBlank()) return
+        context.dinuPrefs.edit {
+            val mapObj = runCatching {
+                JSONObject(it[Keys.SECRET_ROOM_LAST_READ_JSON]?.ifBlank { "{}" } ?: "{}")
+            }.getOrDefault(JSONObject())
+            mapObj.put(roomId, maxOf(mapObj.optLong(roomId, 0L), timestampMillis))
+            it[Keys.SECRET_ROOM_LAST_READ_JSON] = mapObj.toString()
+        }
+    }
+
+    suspend fun saveCloudOverrides(
+        workerUrl: String? = null,
+        supabaseUrl: String? = null,
+        supabaseAnonKey: String? = null
+    ) {
+        context.dinuPrefs.edit {
+            if (workerUrl != null) it[Keys.WORKER_URL_OVERRIDE] = workerUrl.trim().trimEnd('/')
+            if (supabaseUrl != null) it[Keys.SUPABASE_URL_OVERRIDE] = supabaseUrl.trim().trimEnd('/')
+            if (supabaseAnonKey != null) it[Keys.SUPABASE_ANON_KEY_OVERRIDE] = supabaseAnonKey.trim()
+        }
+    }
+
+    suspend fun recordBackupTimestamp(isExport: Boolean) {
+        val now = System.currentTimeMillis()
+        context.dinuPrefs.edit {
+            if (isExport) it[Keys.LAST_BACKUP_EXPORT_MILLIS] = now
+            else it[Keys.LAST_BACKUP_IMPORT_MILLIS] = now
+        }
     }
 }

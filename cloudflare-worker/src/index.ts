@@ -3,6 +3,7 @@ export interface Env {
   MEDIA_BUCKET: R2Bucket;
   ADMIN_API_SECRET: string;
   WORKER_AUTH_SECRET: string;
+  GEMINI_API_KEY?: string;
   MEDIA_TTL_MS?: string;
 }
 
@@ -89,6 +90,270 @@ export default {
     const nowMs = Date.now();
 
     try {
+      // =========================================================================
+      // 0. HEALTH CHECK & UNIFIED GEMINI AI RELAY + LIVE CONFIG / KEYS / CRM
+      // =========================================================================
+      if (request.method === "GET" && (path === "/health" || path === "/")) {
+        let d1Ok = false;
+        try {
+          await env.DB.prepare("SELECT 1 AS ok").first();
+          d1Ok = true;
+        } catch {
+          d1Ok = false;
+        }
+        return jsonResponse({
+          ok: true,
+          worker: "dinuv2",
+          d1Ok,
+          r2Ok: Boolean(env.MEDIA_BUCKET),
+          aiRelayConfigured: Boolean(env.GEMINI_API_KEY && env.GEMINI_API_KEY.length > 10),
+          timestamp: nowMs,
+        });
+      }
+
+      if (request.method === "POST" && path === "/api/ai/generate") {
+        const body = (await request.json()) as {
+          parts?: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+          primaryModel?: string;
+          fallbackModel?: string;
+          temperature?: number;
+          adminKeyOverride?: string;
+        };
+        const headerKey = request.headers.get("X-Admin-Gemini-Key")?.trim() ?? "";
+        const apiKey = (env.GEMINI_API_KEY?.trim() || body.adminKeyOverride?.trim() || headerKey);
+        if (!apiKey || apiKey.startsWith("your_")) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: "Admin Gemini API key is not configured on Worker or Admin Command Hub.",
+            },
+            503
+          );
+        }
+        const parts = Array.isArray(body.parts) ? body.parts : [];
+        if (parts.length === 0) {
+          return jsonResponse({ ok: false, error: "Empty prompt parts" }, 400);
+        }
+
+        const models = Array.from(
+          new Set([
+            body.primaryModel?.trim() || "gemini-2.5-flash",
+            body.fallbackModel?.trim() || "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+          ])
+        );
+
+        let lastError = "AI generation failed";
+        for (const model of models) {
+          try {
+            const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+              model
+            )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+            const geminiResp = await fetch(geminiUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contents: [{ parts }],
+                generationConfig: {
+                  temperature: typeof body.temperature === "number" ? body.temperature : 0.35,
+                },
+              }),
+            });
+            const rawText = await geminiResp.text();
+            if (!geminiResp.ok) {
+              lastError = `HTTP ${geminiResp.status} (${model}): ${rawText.slice(0, 260)}`;
+              continue;
+            }
+            const parsed = JSON.parse(rawText) as {
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+            };
+            const outText =
+              parsed.candidates?.[0]?.content?.parts
+                ?.map((p) => p.text ?? "")
+                .join("\n")
+                .trim() ?? "";
+            if (outText) {
+              return jsonResponse({ ok: true, modelUsed: model, text: outText });
+            }
+            lastError = `Empty response from ${model}`;
+          } catch (e) {
+            lastError = e instanceof Error ? e.message : String(e);
+          }
+        }
+        return jsonResponse({ ok: false, error: lastError }, 502);
+      }
+
+      if (request.method === "GET" && path === "/api/config/live") {
+        const row = await env.DB.prepare(
+          `SELECT config_json, version, updated_at FROM live_config WHERE id = 'global'`
+        ).first<{ config_json: string; version: number; updated_at: number }>();
+        if (!row) {
+          return jsonResponse({ ok: true, version: 1, config: {} });
+        }
+        return jsonResponse({
+          ok: true,
+          version: row.version,
+          updatedAt: row.updated_at,
+          config: JSON.parse(row.config_json || "{}"),
+        });
+      }
+
+      if (request.method === "POST" && path === "/api/config/live") {
+        const body = (await request.json()) as { config?: Record<string, unknown>; version?: number };
+        const serialized = JSON.stringify(body.config ?? body ?? {});
+        const existing = await env.DB.prepare(
+          `SELECT version FROM live_config WHERE id = 'global'`
+        ).first<{ version: number }>();
+        const nextVer = Math.max(body.version ?? 1, (existing?.version ?? 0) + 1);
+        await env.DB.prepare(
+          `INSERT INTO live_config (id, config_json, version, updated_at)
+           VALUES ('global', ?1, ?2, ?3)
+           ON CONFLICT(id) DO UPDATE SET
+             config_json = excluded.config_json,
+             version = excluded.version,
+             updated_at = excluded.updated_at`
+        )
+          .bind(serialized, nextVer, nowMs)
+          .run();
+        return jsonResponse({ ok: true, version: nextVer, updatedAt: nowMs });
+      }
+
+      if (request.method === "GET" && path === "/api/keys") {
+        await env.DB.prepare(`DELETE FROM access_keys WHERE expires_at > 0 AND expires_at <= ?1`)
+          .bind(nowMs)
+          .run();
+        const res = await env.DB.prepare(
+          `SELECT id, access_key, key_type, uses_remaining, max_uses, expires_at, created_by, is_revoked, created_at
+           FROM access_keys WHERE is_revoked = 0 ORDER BY created_at DESC LIMIT 100`
+        ).all();
+        return jsonResponse({ ok: true, keys: res.results ?? [] });
+      }
+
+      if (request.method === "POST" && path === "/api/keys") {
+        const body = (await request.json()) as {
+          id?: string;
+          accessKey?: string;
+          keyType?: string;
+          usesRemaining?: number;
+          maxUses?: number;
+          expiresAtMillis?: number;
+          createdBy?: string;
+          revoke?: boolean;
+        };
+        if (body.revoke && body.id) {
+          await env.DB.prepare(`DELETE FROM access_keys WHERE id = ?1`).bind(body.id).run();
+          return jsonResponse({ ok: true, revoked: true });
+        }
+        const key = (body.accessKey ?? "").trim().toUpperCase();
+        if (key.length < 5 || key.length > 11) {
+          return jsonResponse({ ok: false, error: "Access key must be 5 to 11 chars" }, 400);
+        }
+        const id = body.id || `key_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        const keyType = body.keyType === "LIMITED_USE" ? "LIMITED_USE" : "UNLIMITED";
+        const uses = Math.max(1, body.usesRemaining ?? 1);
+        await env.DB.prepare(
+          `INSERT INTO access_keys (id, access_key, key_type, uses_remaining, max_uses, expires_at, created_by, is_revoked, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)
+           ON CONFLICT(access_key) DO UPDATE SET
+             key_type = excluded.key_type,
+             uses_remaining = excluded.uses_remaining,
+             max_uses = excluded.max_uses,
+             expires_at = excluded.expires_at,
+             is_revoked = 0`
+        )
+          .bind(id, key, keyType, uses, body.maxUses ?? uses, body.expiresAtMillis ?? 0, body.createdBy ?? "Admin", nowMs)
+          .run();
+        return jsonResponse({ ok: true, id, accessKey: key });
+      }
+
+      if (request.method === "POST" && path === "/api/keys/redeem") {
+        const body = (await request.json()) as { accessKey?: string };
+        const cleanKey = (body.accessKey ?? "").trim().toUpperCase();
+        if (!cleanKey) return jsonResponse({ ok: false, valid: false }, 400);
+        const row = await env.DB.prepare(
+          `SELECT id, key_type, uses_remaining, expires_at FROM access_keys
+           WHERE UPPER(access_key) = ?1 AND is_revoked = 0`
+        )
+          .bind(cleanKey)
+          .first<{ id: string; key_type: string; uses_remaining: number; expires_at: number }>();
+        if (!row) return jsonResponse({ ok: false, valid: false, error: "Invalid key" }, 404);
+        if (row.expires_at > 0 && row.expires_at <= nowMs) {
+          await env.DB.prepare(`DELETE FROM access_keys WHERE id = ?1`).bind(row.id).run();
+          return jsonResponse({ ok: false, valid: false, error: "Key expired" }, 410);
+        }
+        let remaining = row.uses_remaining;
+        if (row.key_type === "LIMITED_USE") {
+          remaining = row.uses_remaining - 1;
+          if (remaining <= 0) {
+            await env.DB.prepare(`DELETE FROM access_keys WHERE id = ?1`).bind(row.id).run();
+          } else {
+            await env.DB.prepare(`UPDATE access_keys SET uses_remaining = ?1 WHERE id = ?2`)
+              .bind(remaining, row.id)
+              .run();
+          }
+        }
+        return jsonResponse({ ok: true, valid: true, usesRemaining: Math.max(0, remaining) });
+      }
+
+      if (request.method === "GET" && path === "/api/crm/students") {
+        const res = await env.DB.prepare(
+          `SELECT user_id, payload_json, updated_at FROM crm_students ORDER BY updated_at DESC LIMIT 500`
+        ).all();
+        return jsonResponse({ ok: true, students: res.results ?? [] });
+      }
+
+      if (request.method === "POST" && path === "/api/crm/students/action") {
+        const body = (await request.json()) as {
+          userId?: string;
+          payloadJson?: string;
+          audit?: {
+            id?: string;
+            adminLabel?: string;
+            action?: string;
+            targetUserId?: string;
+            targetLabel?: string;
+            details?: string;
+          };
+        };
+        const stmts: D1PreparedStatement[] = [];
+        if (body.userId && body.payloadJson) {
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO crm_students (user_id, payload_json, updated_at)
+               VALUES (?1, ?2, ?3)
+               ON CONFLICT(user_id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at`
+            ).bind(body.userId, body.payloadJson, nowMs)
+          );
+        }
+        if (body.audit?.action) {
+          const aid = body.audit.id || `aud_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO admin_audit_logs (id, admin_label, action, target_user_id, target_label, details, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+            ).bind(
+              aid,
+              body.audit.adminLabel ?? "Admin",
+              body.audit.action,
+              body.audit.targetUserId ?? "",
+              body.audit.targetLabel ?? "",
+              body.audit.details ?? "",
+              nowMs
+            )
+          );
+        }
+        if (stmts.length > 0) await env.DB.batch(stmts);
+        return jsonResponse({ ok: true, updatedAt: nowMs });
+      }
+
+      if (request.method === "GET" && path === "/api/crm/audit") {
+        const res = await env.DB.prepare(
+          `SELECT id, admin_label, action, target_user_id, target_label, details, created_at
+           FROM admin_audit_logs ORDER BY created_at DESC LIMIT 120`
+        ).all();
+        return jsonResponse({ ok: true, logs: res.results ?? [] });
+      }
+
       // =========================================================================
       // 1. DELTA VERSION SYNC & MCQ VAULT ENDPOINTS
       // =========================================================================
@@ -640,6 +905,61 @@ export default {
           .bind(user.uid)
           .all();
         return jsonResponse({ bounties: res.results ?? [] });
+      }
+
+      if (request.method === "GET" && path === "/api/app/version") {
+        const row = await env.DB.prepare(
+          `SELECT payload_json, version_number FROM live_config WHERE id = 'app_version'`
+        ).first<{ payload_json: string; version_number: number }>();
+        if (row?.payload_json) {
+          const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+          return jsonResponse({
+            versionCode: parsed.versionCode ?? row.version_number ?? 1,
+            versionName: parsed.versionName ?? "1.0",
+            mandatory: Boolean(parsed.mandatory ?? false),
+            downloadUrl: parsed.downloadUrl ?? "",
+            releaseNotes:
+              parsed.releaseNotes ??
+              "नए अल्ट्रा-एडवांस्ड हिंदी प्रश्न, 3D मॉडल्स और परफॉर्मेंस सुधार उपलब्ध हैं।",
+            contentManifestVersion: parsed.contentManifestVersion ?? 1,
+          });
+        }
+        return jsonResponse({
+          versionCode: 1,
+          versionName: "1.0",
+          mandatory: false,
+          downloadUrl: "",
+          releaseNotes: "DINU NEET 2027 V2 Live & Up-to-date",
+          contentManifestVersion: 1,
+        });
+      }
+
+      if (request.method === "POST" && path === "/api/app/version") {
+        const body = await request.json<{
+          versionCode?: number;
+          versionName?: string;
+          mandatory?: boolean;
+          downloadUrl?: string;
+          releaseNotes?: string;
+          contentManifestVersion?: number;
+        }>();
+        const verCode = Math.max(1, Number(body.versionCode ?? 1));
+        const nowMs = Date.now();
+        const payload = {
+          versionCode: verCode,
+          versionName: body.versionName || "1.0",
+          mandatory: Boolean(body.mandatory),
+          downloadUrl: body.downloadUrl || "",
+          releaseNotes: body.releaseNotes || "",
+          contentManifestVersion: Math.max(1, Number(body.contentManifestVersion ?? 1)),
+        };
+        await env.DB.prepare(
+          `INSERT OR REPLACE INTO live_config (id, payload_json, version_number, updated_at)
+           VALUES ('app_version', ?1, ?2, ?3)`
+        )
+          .bind(JSON.stringify(payload), verCode, nowMs)
+          .run();
+        return jsonResponse({ ok: true, ...payload });
       }
 
       return jsonResponse({ error: "Route not found" }, 404);

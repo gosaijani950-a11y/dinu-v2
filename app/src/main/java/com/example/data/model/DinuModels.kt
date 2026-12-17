@@ -1,12 +1,16 @@
 package com.example.data.model
 
-import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
 import org.json.JSONArray
 import org.json.JSONObject
+
+data class Timestamp(
+    val seconds: Long = System.currentTimeMillis() / 1000L,
+    val nanoseconds: Int = 0
+) {
+    companion object {
+        fun now(): Timestamp = Timestamp()
+    }
+}
 
 enum class ShieldTier(
     val title: String,
@@ -246,10 +250,8 @@ data class ThreeDModelItem(
 
 // --- Cloud / Realtime Entities ---
 
-@Keep
-@IgnoreExtraProperties
 data class UserProfile(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val username: String = "aspirant",
     val fullName: String = "NEET Aspirant",
@@ -262,8 +264,8 @@ data class UserProfile(
     val squadId: String = "",
     val examTarget: String = "NEET_2027",
     val presenceOnline: Boolean = true,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now(),
+    val updatedAt: Timestamp? = Timestamp.now()
 ) {
     val accuracyPct: Int
         get() {
@@ -272,23 +274,19 @@ data class UserProfile(
         }
 }
 
-@Keep
-@IgnoreExtraProperties
 data class UserPrivateSecurity(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val email: String = "",
     val mobileNumber: String = "",
     val securityCode: String = "4829",
     val secretCode: String = "NEET27",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now(),
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class QuizActivityLog(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val username: String = "",
     val squadId: String = "",
@@ -298,13 +296,11 @@ data class QuizActivityLog(
     val wrongCount: Long = 0L,
     val scoreDelta: Long = 0L,
     val examTarget: String = "NEET_2027",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class Squad(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val name: String = "",
     val inviteCode: String = "",
     val leaderUid: String = "",
@@ -313,14 +309,12 @@ data class Squad(
     val totalCorrect: Long = 0L,
     val totalAttempts: Long = 0L,
     val examTarget: String = "NEET_2027",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now(),
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class DuelMatch(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val hostUid: String = "",
     val hostName: String = "",
     val guestUid: String = "",
@@ -332,14 +326,13 @@ data class DuelMatch(
     val guestScore: Long = 0L,
     val winnerUid: String = "",
     val examTarget: String = "NEET_2027",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now(),
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class CommunityMessage(
-    @DocumentId val id: String = "",
+    val id: String = "",
+    val clientMessageId: String = "",
     val userId: String = "",
     val username: String = "",
     val shieldTier: String = ShieldTier.BRONZE.name,
@@ -357,41 +350,40 @@ data class CommunityMessage(
     val expiresAtMillis: Long = 0L, // Admin Global or User Personal self-destruct
     val likedByUids: List<String> = emptyList(),
     val reportedByUids: List<String> = emptyList(),
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val deliveryStatus: String = "SENT", // SENDING, SENT, DELIVERED, SEEN, FAILED
+    val createdAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class CommunitySettings(
-    @DocumentId val id: String = "global",
+    val id: String = "global",
     val isLocked: Boolean = false,
     val globalSelfDestructEnabled: Boolean = false,
     val globalSelfDestructSeconds: Long = 30L,
     val slowModeSeconds: Int = 0,
     val blockedCommunityUids: List<String> = emptyList(),
     val updatedBy: String = "",
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class SecretRoom(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val roomCode: String = "",
     val title: String = "",
     val creatorUid: String = "",
     val memberUids: List<String> = emptyList(),
     val roomMode: String = "SECRET_CHAT",
     val typingUid: String = "",
+    val typingUpdatedAtMillis: Long = 0L,
+    val partnerOnline: Boolean = false,
+    val partnerLastSeenMillis: Long = 0L,
     val pomodoroEndsAtMillis: Long = 0L,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now(),
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class SecretMessage(
-    @DocumentId val id: String = "",
+    val id: String = "",
+    val clientMessageId: String = "",
     val senderId: String = "",
     val senderName: String = "",
     val memberUids: List<String> = emptyList(),
@@ -403,14 +395,14 @@ data class SecretMessage(
     val mediaExpiresAtMillis: Long = 0L,
     val ttlSeconds: Long = 90L,
     val expiresAtMillis: Long = 0L,
+    val deliveredToUids: List<String> = emptyList(),
     val seenByUids: List<String> = emptyList(),
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val deliveryStatus: String = "SENT",
+    val createdAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class QuestionReport(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val username: String = "",
     val questionId: String = "",
@@ -419,14 +411,12 @@ data class QuestionReport(
     val note: String = "",
     val status: String = "OPEN",
     val examTarget: String = "NEET_2027",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now(),
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class EmergencyTicket(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val fullName: String = "",
     val username: String = "",
@@ -436,21 +426,27 @@ data class EmergencyTicket(
     val securityCode: String = "",
     val secretCode: String = "",
     val status: String = "OPEN",
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class AppConfig(
-    @DocumentId val id: String = "",
+    val id: String = "global",
     val lockMode: String = "NONE",
     val activeAccessKey: String = "DINU@2027",
     val keyType: String = "UNLIMITED",
     val usesRemaining: Long = 100L,
     val keyExpiresAtMillis: Long = 0L,
     val announcement: String = "NEET UG 2027 Rank Booster Mode Active!",
+    val scheduledLockEnabled: Boolean = false,
+    val lockStartEpochMillis: Long = 0L,
+    val lockEndEpochMillis: Long = 0L,
+    val lockHeadline: String = "DINU NEET 2027 • Access Lock",
+    val lockMessage: String = "Admin has activated Smart Access Key lock. Enter your 5–11 char key to unlock.",
+    val whatsappAdminNumber: String = "",
+    val whatsappChannelUrl: String = "https://whatsapp.com/channel/",
+    val configVersion: Long = 1L,
     val updatedBy: String = "",
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
 // --- Admin-Editable Header 1/2/3-Tap Action Engine ---
@@ -654,10 +650,8 @@ data class StudioGenerationRequest(
     val sourceExtractText: String = ""
 )
 
-@Keep
-@IgnoreExtraProperties
 data class PublishedQuizModule(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val moduleId: String = "",
     val title: String = "",
     val subject: String = "ALL",
@@ -667,14 +661,12 @@ data class PublishedQuizModule(
     val questionsJson: String = "[]",
     val publishedBy: String = "",
     val examTarget: String = "NEET_2027",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now(),
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
-@Keep
-@IgnoreExtraProperties
 data class SubAdminAccount(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val subAdminId: String = "",
     val name: String = "",
     val handleOrEmail: String = "",
@@ -686,8 +678,8 @@ data class SubAdminAccount(
     val manageEmergencyBox: Boolean = false,
     val manageSquads: Boolean = true,
     val createdBy: String = "",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAt: Timestamp? = Timestamp.now(),
+    val updatedAt: Timestamp? = Timestamp.now()
 )
 
 object NeetQuestionJsonCodec {

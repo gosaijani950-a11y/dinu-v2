@@ -107,6 +107,7 @@ import com.example.data.local.MistakeNoteEntity
 import com.example.data.local.SavedAiAnswerEntity
 import com.example.data.local.StudyFolderEntity
 import com.example.data.local.VaultEntryEntity
+import com.example.data.model.MultiAngleExplanationState
 import com.example.data.model.NeetQuestion
 import com.example.data.model.NeetSubject
 import com.example.data.model.QuizDeliveryMode
@@ -129,11 +130,15 @@ fun QuizOmrScreen(
     savedQuestionIds: Set<String> = emptySet(),
     starredQuestionIds: Set<String> = emptySet(),
     privateVaultRefs: Set<String> = emptySet(),
+    explainStates: Map<String, MultiAngleExplanationState> = emptyMap(),
     onSelectOption: (Int, Int) -> Unit,
     onToggleTukka: (Int) -> Unit,
     onJumpTo: (Int) -> Unit,
     onToggleOmr: () -> Unit,
     onRequestHint: (NeetQuestion) -> Unit,
+    onTapAiExplainNextAngle: (NeetQuestion, Int) -> Unit = { _, _ -> },
+    onToggleActiveRecallBlur: (String) -> Unit = {},
+    onSaveExplanationToMistakeVault: (NeetQuestion, Int) -> Unit = { _, _ -> },
     onReportQuestion: (NeetQuestion) -> Unit,
     onSaveToVault: (NeetQuestion, String) -> Unit,
     onSaveQuestionToPrivateVault: (NeetQuestion) -> Unit = {},
@@ -359,6 +364,59 @@ fun QuizOmrScreen(
                                 )
                             }
                         }
+
+                        Spacer(Modifier.height(8.dp))
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, CyanSpark.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    "🔥 Per-Question Time & Accuracy Heatmap (Tap to Jump)",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = CyanSpark
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    questions.indices.forEach { qIdx ->
+                                        val pick = session.selectedAnswers[qIdx]
+                                        val t = session.questionTimeSeconds[qIdx] ?: 0
+                                        val isOk = pick != null && pick == questions[qIdx].correctIndex
+                                        val cellColor = when {
+                                            pick == null -> GoldShield
+                                            isOk && t <= 35 -> EmeraldRank
+                                            isOk -> CobaltAccent
+                                            else -> DinuCrimson
+                                        }
+                                        Surface(
+                                            color = cellColor.copy(alpha = 0.18f),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier
+                                                .border(1.dp, cellColor.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { onJumpTo(qIdx) }
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                Text(
+                                                    "Q${qIdx + 1}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = cellColor
+                                                )
+                                                Text("${t}s", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -505,24 +563,279 @@ fun QuizOmrScreen(
                                     itemTime > 45 || itemSw == 1 -> "Calculated 50-50"
                                     else -> "Sure Shot"
                                 }
-                                val blunderTag = when {
-                                    itemSelected == null -> "Skipped (0)"
-                                    itemSelected == itemQ.correctIndex && itemTukka -> "Inaccuracy (?! • Lucky Tukka, $riskLabel)"
-                                    itemSelected == itemQ.correctIndex && itemTime <= 30 && itemSw == 0 -> "Brilliant (!! • +4 • $riskLabel)"
-                                    itemSelected == itemQ.correctIndex -> "Best Accuracy (+4 • $riskLabel)"
-                                    itemSw > 0 -> "Blunder (?? • switched ${itemSw}×, $riskLabel, -1)"
-                                    else -> "Mistake (? • $riskLabel, -1)"
+                                val isAnswerCorrect = itemSelected == itemQ.correctIndex
+                                val correctOptionLetter = ('A' + itemQ.correctIndex.coerceIn(0, 3)).toString()
+                                val explainState = explainStates[itemQ.id]
+                                val blurActive = explainState?.activeRecallBlurEnabled == true
+
+                                fun maskForActiveRecall(text: String): String {
+                                    if (!blurActive) return text
+                                    return text
+                                        .replace(Regex("π\\s*=\\s*[^,\\s।]+"), "[░░ सूत्र Tap to Reveal ░░]")
+                                        .replace(Regex("\\b(CRT|nRT|NCERT)\\b"), "[░░ $1 ░░]")
                                 }
+
+                                val shortText = explainState?.shortExplanation?.takeIf { it.isNotBlank() }
+                                    ?: itemQ.shortExplanation.ifBlank {
+                                        itemQ.explanation.lines().filter { it.isNotBlank() }.take(2).joinToString(" ")
+                                    }.ifBlank {
+                                        "NCERT (${itemQ.chapter}) के मूल सूत्र के अनुसार विकल्प $correctOptionLetter (${itemQ.options.getOrElse(itemQ.correctIndex) { "" }}) पूर्णतः सही है।"
+                                    }
+
+                                val nextAngleLabel = when {
+                                    explainState == null || !explainState.hasLoadedDeepLevel2 -> "✨ AI Explain"
+                                    else -> "✨ AI Explain → Angle #${explainState.currentAngleNumber + 1}"
+                                }
+
+                                // Universal 3-Stage Multi-Angle AI Explain Card (Matches 1796041723725_ac73f1ed.png)
                                 Card(
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                                    modifier = Modifier.fillMaxWidth()
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0E1424)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(
+                                            1.4.dp,
+                                            GoldShield.copy(alpha = 0.65f),
+                                            RoundedCornerShape(16.dp)
+                                        )
+                                        .testTag("quiz_multi_angle_explain_card")
                                 ) {
-                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        Text(blunderTag, style = MaterialTheme.typography.titleSmall, color = GoldShield)
-                                        Text(itemQ.explanation, style = MaterialTheme.typography.bodyMedium)
-                                        if (itemQ.shortcutTrick.isNotBlank()) {
-                                            Text("⚡ Shortcut: ${itemQ.shortcutTrick}", style = MaterialTheme.typography.bodySmall, color = EmeraldRank)
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        // Top Row: ✓ Correct / ✕ Wrong + Source Badge on Left, ✨ AI Explain Button on Right
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = if (isAnswerCorrect) {
+                                                        "✓ Correct (+4 • $riskLabel)"
+                                                    } else {
+                                                        "✕ Wrong • Correct Option: $correctOptionLetter"
+                                                    },
+                                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                                                    color = if (isAnswerCorrect) EmeraldRank else DinuCrimson
+                                                )
+                                                Text(
+                                                    text = "Source: ${itemQ.sourceBadge} • ${itemQ.ncertRef}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color(0xFF94A3B8)
+                                                )
+                                            }
+
+                                            // Top-right Glowing Purple Pill Button: ✨ AI Explain / Explain Again
+                                            Surface(
+                                                color = Color(0xFF6D28D9),
+                                                shape = RoundedCornerShape(50),
+                                                modifier = Modifier
+                                                    .border(1.2.dp, Color(0xFFC084FC), RoundedCornerShape(50))
+                                                    .clip(RoundedCornerShape(50))
+                                                    .clickable(enabled = explainState?.isLoadingDeepOrAngle != true) {
+                                                        onTapAiExplainNextAngle(itemQ, itemSelected ?: itemQ.correctIndex)
+                                                    }
+                                                    .testTag("quiz_ai_explain_button")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    if (explainState?.isLoadingDeepOrAngle == true) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(13.dp),
+                                                            strokeWidth = 2.dp,
+                                                            color = Color.White
+                                                        )
+                                                    } else {
+                                                        Icon(
+                                                            Icons.Filled.AutoAwesome,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(14.dp)
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = if (explainState?.isLoadingDeepOrAngle == true) "Thinking..." else nextAngleLabel,
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                                        color = Color.White
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        // STAGE 1: Instant Auto 2-Line Crisp Short Explanation
+                                        if (explainState?.isLoadingShort == true) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(16.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = GoldShield
+                                                )
+                                                Text(
+                                                    text = "Instant 2-line Hindi explanation तैयार हो रही है...",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = GoldShield
+                                                )
+                                            }
+                                        } else {
+                                            Text(
+                                                text = maskForActiveRecall(shortText),
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                color = Color(0xFFF8FAFC)
+                                            )
+                                        }
+
+                                        if (itemQ.shortcutTrick.isNotBlank() && explainState?.hasLoadedDeepLevel2 != true) {
+                                            Text(
+                                                text = "⚡ Shortcut: ${maskForActiveRecall(itemQ.shortcutTrick)}",
+                                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = EmeraldRank
+                                            )
+                                        }
+
+                                        // STAGE 2: Tap 1 on ✨ AI Explain -> Deep Structured Explanation (Level 2)
+                                        if (explainState?.hasLoadedDeepLevel2 == true) {
+                                            Surface(
+                                                color = Color(0xFF151C32),
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .border(1.dp, Color(0xFF6366F1).copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "Angle #1 • AI Deeper Explanation & Memory Trick",
+                                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                                                        color = Color(0xFFA5B4FC)
+                                                    )
+                                                    Text(
+                                                        text = "• छात्र की गलती (ट्रैप): ${maskForActiveRecall(explainState.deepTrapAnalysis)}",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = Color(0xFFFCA5A5)
+                                                    )
+                                                    Text(
+                                                        text = "• NCERT का मूल नियम: ${maskForActiveRecall(explainState.deepNcertRule)}",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = Color(0xFFE2E8F0)
+                                                    )
+                                                    Text(
+                                                        text = "• याद रखने की सुपर-ईज़ी ट्रिक: ${maskForActiveRecall(explainState.deepMemoryTrick)}",
+                                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = EmeraldRank
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        // STAGE 3: Tap 2, 3, 4+ -> Completely Different Pedagogical Angles (Never Repeats)
+                                        explainState?.extraAngles?.forEach { angleEntry ->
+                                            Surface(
+                                                color = Color(0xFF19132E),
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .border(1.dp, Color(0xFFA855F7).copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "✨ ${angleEntry.angleTitle}",
+                                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                                                        color = Color(0xFFD8B4FE)
+                                                    )
+                                                    Text(
+                                                        text = maskForActiveRecall(angleEntry.explanationHindi),
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = Color(0xFFF8FAFC)
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        // Bottom CTA Bar: Full-Width Purple Angle #2 / #3 Button + Active Recall Blur + Save to Mistake Vault
+                                        Button(
+                                            onClick = {
+                                                onTapAiExplainNextAngle(itemQ, itemSelected ?: itemQ.correctIndex)
+                                            },
+                                            enabled = explainState?.isLoadingDeepOrAngle != true,
+                                            shape = RoundedCornerShape(50),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = Color(0xFF7C3AED),
+                                                contentColor = Color.White
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(42.dp)
+                                                .testTag("quiz_explain_again_angle_button")
+                                        ) {
+                                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = if (explainState == null || !explainState.hasLoadedDeepLevel2) {
+                                                    "AI Explain → Deep NCERT + Trap + Trick"
+                                                } else {
+                                                    "AI Explain → Angle #${explainState.currentAngleNumber + 1} / #${explainState.currentAngleNumber + 2}"
+                                                },
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold)
+                                            )
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Surface(
+                                                color = if (blurActive) GoldShield.copy(alpha = 0.22f) else Color(0xFF192236),
+                                                shape = RoundedCornerShape(50),
+                                                modifier = Modifier
+                                                    .border(
+                                                        1.dp,
+                                                        if (blurActive) GoldShield else Color(0xFF334155),
+                                                        RoundedCornerShape(50)
+                                                    )
+                                                    .clip(RoundedCornerShape(50))
+                                                    .clickable { onToggleActiveRecallBlur(itemQ.id) }
+                                                    .testTag("active_recall_blur_toggle")
+                                            ) {
+                                                Text(
+                                                    text = if (blurActive) "⚙️ Active Recall Blur: ON" else "⚙️ Active Recall Blur",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = GoldShield,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                )
+                                            }
+
+                                            Surface(
+                                                color = Color(0xFF17253B),
+                                                shape = RoundedCornerShape(50),
+                                                modifier = Modifier
+                                                    .border(1.dp, CyanSpark.copy(alpha = 0.6f), RoundedCornerShape(50))
+                                                    .clip(RoundedCornerShape(50))
+                                                    .clickable {
+                                                        onSaveExplanationToMistakeVault(itemQ, itemSelected ?: itemQ.correctIndex)
+                                                    }
+                                                    .testTag("save_to_mistake_vault_button")
+                                            ) {
+                                                Text(
+                                                    text = "📒 Save to Mistake Vault",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = CyanSpark,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -591,16 +904,20 @@ private fun GlowingSaveButton(
             .then(
                 if (isSaved) {
                     Modifier.drawBehind {
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(
-                                    CyanSpark.copy(alpha = glowAlpha * 0.72f),
-                                    CobaltAccent.copy(alpha = glowAlpha * 0.35f),
-                                    Color.Transparent
-                                )
-                            ),
-                            radius = size.maxDimension * 0.75f
-                        )
+                        val r = (size.maxDimension * 0.75f).coerceAtLeast(1f)
+                        if (size.maxDimension > 0f) {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        CyanSpark.copy(alpha = glowAlpha * 0.72f),
+                                        CobaltAccent.copy(alpha = glowAlpha * 0.35f),
+                                        Color.Transparent
+                                    ),
+                                    radius = r
+                                ),
+                                radius = r
+                            )
+                        }
                     }
                 } else {
                     Modifier
@@ -1552,3 +1869,93 @@ fun ProVaultScreen(
         }
     }
 }
+
+@Composable
+fun TrapHunterLauncherScreen(
+    isLoadingAi: Boolean,
+    onStartTrapDrill: (com.example.data.model.NeetSubject?, Int) -> Unit,
+    onGenerateAiTraps: (com.example.data.model.NeetSubject?, Int) -> Unit,
+    onOpenNcertDecoder: () -> Unit,
+    onOpenMistakeNotebook: () -> Unit
+) {
+    var selectedSubject by remember { mutableStateOf<com.example.data.model.NeetSubject?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("🎯 NCERT Trap Hunter Engine", style = MaterialTheme.typography.titleLarge, color = DinuCrimson)
+        Text(
+            "Target Assertion-Reason, Incorrect-Statement, Except/Not-True, and NCERT Footnote traps across Physics, Chemistry, Botany & Zoology.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = DinuCrimson.copy(alpha = 0.12f)),
+            modifier = Modifier.fillMaxWidth().border(1.dp, DinuCrimson.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Select Trap Target Subject", style = MaterialTheme.typography.titleSmall, color = GoldShield)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedSubject == null,
+                        onClick = { selectedSubject = null },
+                        label = { Text("All NEET") }
+                    )
+                    com.example.data.model.NeetSubject.entries.forEach { subj ->
+                        FilterChip(
+                            selected = selectedSubject == subj,
+                            onClick = { selectedSubject = subj },
+                            label = { Text(subj.label) }
+                        )
+                    }
+                }
+                Button(
+                    onClick = { onStartTrapDrill(selectedSubject, 20) },
+                    colors = ButtonDefaults.buttonColors(containerColor = DinuCrimson),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Text("Launch NCERT Trap Hunter (20 Qs)", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = { onStartTrapDrill(selectedSubject, 10) },
+                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                ) {
+                    Text("10 Qs Rapid Trap Sprint")
+                }
+                Button(
+                    onClick = { onGenerateAiTraps(selectedSubject, 15) },
+                    enabled = !isLoadingAi,
+                    colors = ButtonDefaults.buttonColors(containerColor = VioletAi),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    if (isLoadingAi) {
+                        CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("AI Generate 15 Fresh Hindi Traps")
+                    }
+                }
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = onOpenNcertDecoder, modifier = Modifier.weight(1f).height(46.dp)) {
+                Text("NCERT Decoder")
+            }
+            OutlinedButton(onClick = onOpenMistakeNotebook, modifier = Modifier.weight(1f).height(46.dp)) {
+                Text("Mistake Notebook")
+            }
+        }
+    }
+}
+

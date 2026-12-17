@@ -101,21 +101,30 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.local.AppPrefsState
+import com.example.data.model.AdminAuditLogEntry
 import com.example.data.model.AdminUserRow
+import com.example.data.model.AiRuntimeConfig
 import com.example.data.model.AppConfig
 import com.example.data.model.EmergencyTicket
+import com.example.data.model.FeatureFlagsConfig
 import com.example.data.model.HeaderIconId
 import com.example.data.model.HeaderTapAction
 import com.example.data.model.HeaderTapConfig
+import com.example.data.model.LiveBannerConfig
+import com.example.data.model.ModerationMode
 import com.example.data.model.NeetQuestion
 import com.example.data.model.NeetSubject
 import com.example.data.model.QuestionReport
 import com.example.data.model.ReportReason
 import com.example.data.model.ShieldTier
+import com.example.data.model.SmartAccessKey
+import com.example.data.model.StudentPreviewSnapshot
 import com.example.data.model.SubAdminAccount
+import com.example.data.model.UnifiedStudentCrmItem
 import com.example.data.model.UserPrivateSecurity
 import com.example.data.model.UserProfile
 import com.example.data.remote.AiUiState
+import com.example.data.remote.WorkerHealthStatus
 import com.example.ui.components.UniversalVaultButton
 import com.example.ui.components.shieldColor
 import com.example.ui.theme.CobaltAccent
@@ -124,7 +133,9 @@ import com.example.ui.theme.EmeraldRank
 import com.example.ui.theme.GoldShield
 import com.example.ui.theme.VioletAi
 import com.example.ui.viewmodel.SubAdminPermissions
+import kotlinx.coroutines.delay
 import java.io.File
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -470,7 +481,20 @@ fun DinuAiBottomSheet(
                         colors = CardDefaults.cardColors(containerColor = DinuCrimson.copy(alpha = 0.14f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(aiState.message, color = DinuCrimson, modifier = Modifier.padding(14.dp))
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(aiState.message, color = DinuCrimson, style = MaterialTheme.typography.bodySmall)
+                            OutlinedButton(
+                                onClick = {
+                                    onAskAi(prompt, attachedBitmap, modeLabel, attachmentBytes, attachmentMime, mediaLabel)
+                                },
+                                modifier = Modifier.fillMaxWidth().height(44.dp).testTag("dinu_ai_retry_button")
+                            ) {
+                                Text("Retry AI Query")
+                            }
+                        }
                     }
                 }
             }
@@ -590,8 +614,43 @@ fun AdminCommandScreen(
     subAdminPermissions: SubAdminPermissions,
     subAdmins: List<SubAdminAccount>,
     publishedModulesCount: Int,
+    crmStudents: List<UnifiedStudentCrmItem> = emptyList(),
+    adminAuditLogs: List<AdminAuditLogEntry> = emptyList(),
+    smartAccessKeys: List<SmartAccessKey> = emptyList(),
+    featureFlags: FeatureFlagsConfig = FeatureFlagsConfig(),
+    liveBanner: LiveBannerConfig = LiveBannerConfig(),
+    aiRuntimeConfig: AiRuntimeConfig = AiRuntimeConfig(),
+    appPrefs: AppPrefsState = AppPrefsState(),
+    workerHealth: WorkerHealthStatus? = null,
+    supabaseHealthText: String = "Not Tested",
+    onSyncCrmNow: () -> Unit = {},
+    onSaveUnifiedStudent: (UnifiedStudentCrmItem, String, String) -> Unit = { _, _, _ -> },
+    onBulkModeration: (Set<String>, ModerationMode) -> Unit = { _, _ -> },
+    buildPreviewSnapshot: (UnifiedStudentCrmItem) -> StudentPreviewSnapshot = {
+        StudentPreviewSnapshot(
+            student = it,
+            appLockActiveForStudent = false,
+            appLockReason = "Unlocked",
+            communityAllowed = true,
+            floatingAiEnabled = true,
+            vaultAccessAllowed = true,
+            modulesAccessAllowed = true,
+            activeFeatureFlagsSummary = emptyList()
+        )
+    },
+    onDeployLiveLockConfig: (String, Boolean, Long, Long, String, String, String, String) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onCreateSmartAccessKey: (String, Boolean, Int, Int) -> Unit = { _, _, _, _ -> },
+    onRevokeSmartAccessKey: (String) -> Unit = {},
+    onDeployFeatureFlagsAndBanner: (FeatureFlagsConfig, LiveBannerConfig) -> Unit = { _, _ -> },
+    onForceClientSync: () -> Unit = {},
+    onSaveAiRuntimeConfig: (AiRuntimeConfig) -> Unit = {},
+    onSaveCloudCredentials: (String, String, String) -> Unit = { _, _, _ -> },
+    onTestAiNow: ((String) -> Unit) -> Unit = {},
+    onTestCloudHealth: () -> Unit = {},
+    onShowToast: (String) -> Unit = {},
     onUpdateSubAdminPermissions: (SubAdminPermissions) -> Unit,
     onEditUserCodes: (String, String, String) -> Unit,
+    onResolveTicket: (String) -> Unit = {},
     onDeleteTicket: (String) -> Unit,
     onResolveReportWithBounty: (String, String?) -> Unit,
     onDeleteReport: (String) -> Unit,
@@ -610,10 +669,6 @@ fun AdminCommandScreen(
     val context = LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     val clipboard = LocalClipboardManager.current
-    var editingRow by remember { mutableStateOf<AdminUserRow?>(null) }
-    var editSecCode by remember { mutableStateOf("") }
-    var editSecretCode by remember { mutableStateOf("") }
-    var userSearchQuery by remember { mutableStateOf("") }
 
     // Bulk Uploader state
     var bulkTitle by remember { mutableStateOf("") }
@@ -628,22 +683,13 @@ fun AdminCommandScreen(
     var newSaKey by remember { mutableStateOf("") }
     var newSaPerms by remember { mutableStateOf(SubAdminPermissions()) }
 
-    var lockMode by remember(appConfig) { mutableStateOf(appConfig?.lockMode ?: "NONE") }
-    var accessKey by remember(appConfig) { mutableStateOf(appConfig?.activeAccessKey ?: "DINU@2027") }
-    var keyType by remember(appConfig) { mutableStateOf(appConfig?.keyType ?: "UNLIMITED") }
-    var usesRemainingInput by remember(appConfig) { mutableStateOf((appConfig?.usesRemaining ?: 100L).toString()) }
-    var expiryHours by remember { mutableIntStateOf(24) }
-    var announcement by remember(appConfig) { mutableStateOf(appConfig?.announcement ?: "NEET UG 2027 Rank Booster Active!") }
     var draftTapConfig by remember(headerTapConfig) { mutableStateOf(headerTapConfig) }
 
-    val displayRows = remember(users, userRows, userSearchQuery) {
-        val base = if (userRows.isNotEmpty()) userRows else users.map { AdminUserRow(profile = it) }
-        if (userSearchQuery.isBlank()) base
-        else base.filter {
-            it.profile.fullName.contains(userSearchQuery, ignoreCase = true) ||
-                it.profile.username.contains(userSearchQuery, ignoreCase = true) ||
-                it.mobileNumber.contains(userSearchQuery, ignoreCase = true)
-        }
+    val displayRows = remember(users, userRows) {
+        if (userRows.isNotEmpty()) userRows else users.map { AdminUserRow(profile = it) }
+    }
+    val isMasterAdmin = remember(adminRoleLabel) {
+        adminRoleLabel.isBlank() || adminRoleLabel.contains("Master", ignoreCase = true)
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -689,17 +735,38 @@ fun AdminCommandScreen(
         ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
             Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Studio & Bulk") })
             Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Emergency (${tickets.size})") })
-            Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Users (${displayRows.size})") })
+            Tab(
+                selected = tab == 2,
+                onClick = { tab = 2 },
+                text = { Text("Users (${if (crmStudents.isNotEmpty()) crmStudents.size else displayRows.size})") },
+                modifier = Modifier.testTag("admin_tab_users_crm")
+            )
             Tab(selected = tab == 3, onClick = { tab = 3 }, text = { Text("Sub-Admins (${subAdmins.size})") })
             Tab(selected = tab == 4, onClick = { tab = 4 }, text = { Text("Reports (${reports.count { it.status == "OPEN" }})") })
-            Tab(selected = tab == 5, onClick = { tab = 5 }, text = { Text("Lock/Key") })
+            Tab(
+                selected = tab == 5,
+                onClick = { tab = 5 },
+                text = { Text("Lock & Kill-Switch") },
+                modifier = Modifier.testTag("admin_tab_lock_kill_switch")
+            )
             Tab(selected = tab == 6, onClick = { tab = 6 }, text = { Text("Tap Actions") }, modifier = Modifier.testTag("admin_tab_tap_actions"))
             Tab(selected = tab == 7, onClick = { tab = 7 }, text = { Text("Health") })
+            Tab(
+                selected = tab == 8,
+                onClick = { tab = 8 },
+                text = { Text("Cloud & API Hub") },
+                modifier = Modifier.testTag("admin_tab_cloud_hub")
+            )
         }
 
         when (tab) {
             // 0: AI Upload & Modules Studio + AI Quiz & Publishing Studio + Study Vault Manager + Bulk MCQ / Notes Uploader
-            0 -> LazyColumn(
+            0 -> if (!isMasterAdmin && !subAdminPermissions.publishContent) {
+                SubAdminLockedNotice(
+                    permissionName = "Publish Study Modules & MCQs",
+                    roleLabel = adminRoleLabel
+                )
+            } else LazyColumn(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -829,7 +896,12 @@ fun AdminCommandScreen(
             }
 
             // 1: Emergency Box (Forgot-Both Tickets)
-            1 -> LazyColumn(
+            1 -> if (!isMasterAdmin && !subAdminPermissions.manageEmergencyBox) {
+                SubAdminLockedNotice(
+                    permissionName = "View & Purge Emergency Box",
+                    roleLabel = adminRoleLabel
+                )
+            } else LazyColumn(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -837,12 +909,39 @@ fun AdminCommandScreen(
                     item { Text("Emergency Box is empty. Zero unresolved Forgot-Both requests!") }
                 } else {
                     items(tickets, key = { it.id }) { t ->
+                        val isResolved = t.status.equals("RESOLVED", ignoreCase = true)
                         Card(
                             shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth().border(1.dp, DinuCrimson.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                            modifier = Modifier.fillMaxWidth().border(
+                                1.dp,
+                                (if (isResolved) EmeraldRank else DinuCrimson).copy(alpha = 0.5f),
+                                RoundedCornerShape(14.dp)
+                            )
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("🚨 ${t.fullName} (@${t.username})", style = MaterialTheme.typography.titleSmall, color = DinuCrimson)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "🚨 ${t.fullName} (@${t.username})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = if (isResolved) EmeraldRank else DinuCrimson,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Surface(
+                                        color = (if (isResolved) EmeraldRank else DinuCrimson).copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(50)
+                                    ) {
+                                        Text(
+                                            text = t.status.ifBlank { "OPEN" },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = if (isResolved) EmeraldRank else DinuCrimson,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
                                 Text("Mobile: ${t.mobileNumber} • Streak: ${t.streakDays}d • Shield: ${t.shieldTier}", style = MaterialTheme.typography.bodySmall)
                                 Text(
                                     "Security Code: ${t.securityCode.ifBlank { "—" }} • Secret Code: ${t.secretCode.ifBlank { "—" }}",
@@ -854,11 +953,14 @@ fun AdminCommandScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     OutlinedButton(onClick = {
-                                        clipboard.setText(
-                                            AnnotatedString(
-                                                "${t.fullName} (@${t.username}) | Mobile: ${t.mobileNumber} | Security: ${t.securityCode} | Secret: ${t.secretCode}"
+                                        runCatching {
+                                            clipboard.setText(
+                                                AnnotatedString(
+                                                    "${t.fullName} (@${t.username}) | Mobile: ${t.mobileNumber} | Security: ${t.securityCode} | Secret: ${t.secretCode}"
+                                                )
                                             )
-                                        )
+                                        }
+                                        onShowToast("Recovery codes copied!")
                                     }) {
                                         Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
@@ -869,10 +971,26 @@ fun AdminCommandScreen(
                                             "DINU NEET Recovery for @${t.username}: Security Code = ${t.securityCode}, Secret Code = ${t.secretCode}"
                                         )
                                         val cleanMob = t.mobileNumber.filter { it.isDigit() }
-                                        val url = if (cleanMob.length >= 10) "https://wa.me/$cleanMob?text=$msg" else "https://wa.me/?text=$msg"
+                                        val normalized = when {
+                                            cleanMob.length == 10 -> "91$cleanMob"
+                                            cleanMob.length >= 11 -> cleanMob
+                                            else -> ""
+                                        }
+                                        val url = if (normalized.isNotBlank()) "https://wa.me/$normalized?text=$msg" else "https://wa.me/?text=$msg"
                                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                                            .onFailure { onShowToast("WhatsApp not found — use Copy instead.") }
                                     }) {
                                         Text("WhatsApp", color = EmeraldRank)
+                                    }
+                                    if (!isResolved) {
+                                        Button(
+                                            onClick = { onResolveTicket(t.id) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldRank)
+                                        ) {
+                                            Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Resolve")
+                                        }
                                     }
                                     Button(
                                         onClick = { onDeleteTicket(t.id) },
@@ -889,66 +1007,29 @@ fun AdminCommandScreen(
                 }
             }
 
-            // 2: Registered Users & Direct Code Editor
-            2 -> LazyColumn(
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                item {
-                    OutlinedTextField(
-                        value = userSearchQuery,
-                        onValueChange = { userSearchQuery = it },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        label = { Text("Search Aspirants by Name, Username, Mobile") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                items(displayRows, key = { it.profile.userId }) { row ->
-                    val u = row.profile
-                    Card(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Column {
-                                Text("${u.fullName} (@${u.username})", style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    "Mob: ${row.mobileNumber.ifBlank { "Not Set" }} • ${u.streakDays}d • ${u.shieldTier} • ${u.totalPoints} pts",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                Text(
-                                    "Security: ${row.securityCode} • Secret: ${row.secretCode}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = GoldShield
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = {
-                                    clipboard.setText(
-                                        AnnotatedString(
-                                            "${u.fullName} (@${u.username}) | Mob: ${row.mobileNumber} | Sec: ${row.securityCode} | Secret: ${row.secretCode}"
-                                        )
-                                    )
-                                }) {
-                                    Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Copy")
-                                }
-                                OutlinedButton(onClick = {
-                                    editingRow = row
-                                    editSecCode = row.securityCode
-                                    editSecretCode = row.secretCode
-                                }) {
-                                    Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Edit Codes")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            // 2: Card #2 — Ultra-Pro Users & Codes CRM + Audit Ledger
+            2 -> if (!isMasterAdmin && !subAdminPermissions.editUserCodes) {
+                SubAdminLockedNotice(
+                    permissionName = "Edit Student Security & Secret Codes",
+                    roleLabel = adminRoleLabel
+                )
+            } else AdminUsersCrmScreen(
+                students = crmStudents,
+                auditLogs = adminAuditLogs,
+                onSyncNow = onSyncCrmNow,
+                onSaveStudentAction = onSaveUnifiedStudent,
+                onBulkModeration = onBulkModeration,
+                buildPreviewSnapshot = buildPreviewSnapshot,
+                onShowToast = onShowToast
+            )
 
             // 3: Sub-Admins CRUD + 6 Permission Toggles
-            3 -> LazyColumn(
+            3 -> if (!isMasterAdmin) {
+                SubAdminLockedNotice(
+                    permissionName = "Master Admin Sub-Admin Management",
+                    roleLabel = adminRoleLabel
+                )
+            } else LazyColumn(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -1084,7 +1165,12 @@ fun AdminCommandScreen(
             }
 
             // 4: Deduplicated Reports & Suggestions Inbox
-            4 -> {
+            4 -> if (!isMasterAdmin && !subAdminPermissions.resolveReports) {
+                SubAdminLockedNotice(
+                    permissionName = "Resolve Reports & Bounties",
+                    roleLabel = adminRoleLabel
+                )
+            } else {
                 val grouped = reports.groupBy { it.questionId }
                 LazyColumn(
                     contentPadding = PaddingValues(16.dp),
@@ -1135,60 +1221,24 @@ fun AdminCommandScreen(
                 }
             }
 
-            // 5: Real-Time App Lock & Smart Access Key Generator
-            5 -> Column(
-                modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("Real-Time App Lock & Smart Access Keys", style = MaterialTheme.typography.titleMedium)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf("NONE", "ALL", "NEW_ONLY", "OLD_ONLY").forEach { mode ->
-                        FilterChip(selected = lockMode == mode, onClick = { lockMode = mode }, label = { Text(mode) })
-                    }
-                }
-                OutlinedTextField(
-                    value = accessKey,
-                    onValueChange = { if (it.length <= 11) accessKey = it },
-                    label = { Text("Smart Access Key (5–11 chars)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+            // 5: Card #3 — Real-Time App Lock, Smart Keys Factory, Feature Kill-Switches & Live Banner
+            5 -> if (!isMasterAdmin && !subAdminPermissions.manageAppLock) {
+                SubAdminLockedNotice(
+                    permissionName = "Control Real-Time App Lock & Keys",
+                    roleLabel = adminRoleLabel
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = keyType == "UNLIMITED", onClick = { keyType = "UNLIMITED" }, label = { Text("Unlimited Uses") })
-                    FilterChip(selected = keyType == "LIMITED_USE", onClick = { keyType = "LIMITED_USE" }, label = { Text("Limited Uses") })
-                }
-                if (keyType == "LIMITED_USE") {
-                    OutlinedTextField(
-                        value = usesRemainingInput,
-                        onValueChange = { usesRemainingInput = it.filter { c -> c.isDigit() }.take(5) },
-                        label = { Text("Allowed Uses Count") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(6, 24, 72).forEach { hrs ->
-                        FilterChip(selected = expiryHours == hrs, onClick = { expiryHours = hrs }, label = { Text("Expires ${hrs}h") })
-                    }
-                }
-                OutlinedTextField(
-                    value = announcement,
-                    onValueChange = { announcement = it },
-                    label = { Text("Global Banner Announcement") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = {
-                        val rem = usesRemainingInput.toLongOrNull()?.coerceAtLeast(1L) ?: 100L
-                        onSaveAppConfig(lockMode, accessKey, expiryHours, announcement, keyType, rem)
-                    },
-                    modifier = Modifier.fillMaxWidth().height(48.dp)
-                ) { Text("Deploy Live Config") }
-            }
+            } else AdminLockKillSwitchScreen(
+                appConfig = appConfig,
+                smartAccessKeys = smartAccessKeys,
+                featureFlags = featureFlags,
+                liveBanner = liveBanner,
+                onDeployLiveLock = onDeployLiveLockConfig,
+                onCreateSmartAccessKey = onCreateSmartAccessKey,
+                onRevokeSmartAccessKey = onRevokeSmartAccessKey,
+                onDeployFlagsAndBanner = onDeployFeatureFlagsAndBanner,
+                onForceClientSync = onForceClientSync,
+                onShowToast = onShowToast
+            )
 
             // 6: Admin Header 1/2/3-Tap Action Configurator
             6 -> LazyColumn(
@@ -1291,7 +1341,7 @@ fun AdminCommandScreen(
             }
 
             // 7: AI Content Health Monitor & Hybrid Storage Telemetry
-            else -> {
+            7 -> {
                 val highErrorQuestions = remember(reports) {
                     reports.groupBy { it.questionId }
                         .entries
@@ -1310,7 +1360,7 @@ fun AdminCommandScreen(
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("📊 Hybrid Split-Storage Telemetry", style = MaterialTheme.typography.titleSmall, color = EmeraldRank)
-                                Text("• Identity, Auth & Capped Logs (500 MB Budget): ${displayRows.size} Students • ${tickets.size} Emergency Tickets • ${subAdmins.size} Sub-Admins", style = MaterialTheme.typography.bodySmall)
+                                Text("• Identity, Auth & Capped Logs (500 MB Budget): ${if (crmStudents.isNotEmpty()) crmStudents.size else displayRows.size} Students • ${tickets.size} Emergency Tickets • ${subAdmins.size} Sub-Admins", style = MaterialTheme.typography.bodySmall)
                                 Text("• Cloudflare D1 Edge SQL (5 GB Budget): $publishedModulesCount Published Modules (Delta-Sync Enabled)", style = MaterialTheme.typography.bodySmall)
                                 Text("• Cloudflare R2 Assets (10 GB Budget): 90-Second Auto-Purge Ephemeral Media Active", style = MaterialTheme.typography.bodySmall)
                             }
@@ -1337,27 +1387,19 @@ fun AdminCommandScreen(
                     }
                 }
             }
-        }
-    }
 
-    if (editingRow != null) {
-        AlertDialog(
-            onDismissRequest = { editingRow = null },
-            title = { Text("Edit Codes: ${editingRow!!.profile.fullName}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = editSecCode, onValueChange = { editSecCode = it }, label = { Text("New Security Code") })
-                    OutlinedTextField(value = editSecretCode, onValueChange = { editSecretCode = it }, label = { Text("New Secret Code") })
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    onEditUserCodes(editingRow!!.profile.userId, editSecCode, editSecretCode)
-                    editingRow = null
-                }) { Text("Save & Sync") }
-            },
-            dismissButton = { TextButton(onClick = { editingRow = null }) { Text("Cancel") } }
-        )
+            // 8: Admin-Only Cloud & API Hub (Gemini Gateway, Supabase & Cloudflare Worker)
+            else -> AdminCloudApiHubSection(
+                aiRuntimeConfig = aiRuntimeConfig,
+                prefs = appPrefs,
+                workerHealth = workerHealth,
+                supabaseHealthText = supabaseHealthText,
+                onSaveAiRuntimeConfig = onSaveAiRuntimeConfig,
+                onSaveCloudCredentials = onSaveCloudCredentials,
+                onTestAiNow = onTestAiNow,
+                onTestCloudHealth = onTestCloudHealth
+            )
+        }
     }
 }
 
@@ -1374,10 +1416,34 @@ private fun PermissionRow(label: String, checked: Boolean, onCheckedChange: (Boo
 }
 
 @Composable
+private fun SubAdminLockedNotice(permissionName: String, roleLabel: String) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = DinuCrimson.copy(alpha = 0.12f)),
+            modifier = Modifier.fillMaxWidth().border(1.dp, DinuCrimson.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("🔒 Sub-Admin Permission Restricted", style = MaterialTheme.typography.titleMedium, color = DinuCrimson)
+                Text(
+                    "Active session ($roleLabel) does not have '$permissionName' enabled. Ask Master Admin to grant this toggle.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun ProfileAndSecurityDialog(
     profile: UserProfile?,
     security: UserPrivateSecurity?,
     prefs: AppPrefsState,
+    whatsappAdminNumber: String = "",
     onToggleWatermark: (Boolean) -> Unit,
     onUpdateCodes: (String, String, String, String, Boolean?) -> Unit,
     onSendEmergencyTicket: (String) -> Unit,
@@ -1439,8 +1505,14 @@ fun ProfileAndSecurityDialog(
                     OutlinedButton(
                         onClick = {
                             val msg = Uri.encode("Hello Admin, I forgot both my Security & Secret codes. Please help reset my DINU NEET account (${profile?.username}).")
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/?text=$msg"))
-                            runCatching { context.startActivity(intent) }
+                            val digits = whatsappAdminNumber.filter { it.isDigit() }
+                            val phone = when {
+                                digits.length == 10 -> "91$digits"
+                                digits.length >= 11 -> digits
+                                else -> ""
+                            }
+                            val url = if (phone.isNotBlank()) "https://wa.me/$phone?text=$msg" else "https://wa.me/?text=$msg"
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("📲 WhatsApp Admin Direct") }
@@ -1725,13 +1797,36 @@ fun TabbedNotificationsDialog(
 fun AppLockGateOverlay(
     lockMode: String,
     announcement: String,
+    lockHeadline: String = "DINU NEET 2027 • Access Lock",
+    lockEndEpochMillis: Long = 0L,
+    whatsappAdminNumber: String = "",
+    whatsappChannelUrl: String = "https://whatsapp.com/channel/",
     onVerifyKey: (String) -> Boolean
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var accessKeyInput by remember { mutableStateOf("") }
+    var verifyError by remember { mutableStateOf<String?>(null) }
+    var remainingSec by remember(lockEndEpochMillis) {
+        mutableIntStateOf(((lockEndEpochMillis - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0))
+    }
+
+    LaunchedEffect(lockEndEpochMillis) {
+        if (lockEndEpochMillis > System.currentTimeMillis()) {
+            while (true) {
+                val left = ((lockEndEpochMillis - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0)
+                remainingSec = left
+                if (left <= 0) break
+                delay(1_000L)
+            }
+        } else {
+            remainingSec = 0
+        }
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.background,
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize().testTag("app_lock_gate_overlay")
     ) {
         Column(
             modifier = Modifier
@@ -1742,7 +1837,21 @@ fun AppLockGateOverlay(
         ) {
             Icon(Icons.Filled.Shield, contentDescription = "Locked", tint = DinuCrimson, modifier = Modifier.size(56.dp))
             Spacer(Modifier.height(12.dp))
-            Text("DINU NEET 2027 • Access Lock ($lockMode)", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                text = lockHeadline.ifBlank { "DINU NEET 2027 • Access Lock ($lockMode)" },
+                style = MaterialTheme.typography.headlineSmall
+            )
+            if (remainingSec > 0) {
+                Spacer(Modifier.height(6.dp))
+                val hrs = remainingSec / 3600
+                val mins = (remainingSec % 3600) / 60
+                val secs = remainingSec % 60
+                Text(
+                    text = String.format(Locale.US, "⏳ Auto-unlocks in %02d:%02d:%02d", hrs, mins, secs),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = GoldShield
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Text(
                 announcement.ifBlank { "Admin has activated Smart Access Key lock. Enter your 5–11 char access key to unlock." },
@@ -1752,15 +1861,33 @@ fun AppLockGateOverlay(
             Spacer(Modifier.height(16.dp))
             OutlinedTextField(
                 value = accessKeyInput,
-                onValueChange = { if (it.length <= 11) accessKeyInput = it },
+                onValueChange = {
+                    if (it.length <= 11) {
+                        accessKeyInput = it
+                        verifyError = null
+                    }
+                },
                 label = { Text("Enter Access Key (5–11 chars)") },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().testTag("app_lock_key_input")
             )
+            if (verifyError != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = verifyError!!,
+                    color = DinuCrimson,
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
             Spacer(Modifier.height(12.dp))
             Button(
-                onClick = { onVerifyKey(accessKeyInput) },
-                modifier = Modifier.fillMaxWidth().height(48.dp)
+                onClick = {
+                    val unlocked = onVerifyKey(accessKeyInput)
+                    if (!unlocked) {
+                        verifyError = "Invalid or expired Access Key. Please contact Admin on WhatsApp."
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("app_lock_unlock_button")
             ) {
                 Text("Unlock DINU NEET")
             }
@@ -1768,20 +1895,34 @@ fun AppLockGateOverlay(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
                     onClick = {
-                        val msg = Uri.encode("Access key 🔑 ?")
+                        val msg = "Access key 🔑 ?"
+                        val encoded = Uri.encode(msg)
+                        val cleanDigits = whatsappAdminNumber.filter { it.isDigit() }
+                        val normalizedPhone = when {
+                            cleanDigits.length == 10 -> "91$cleanDigits"
+                            cleanDigits.length >= 11 -> cleanDigits
+                            else -> ""
+                        }
+                        val url = if (normalizedPhone.isNotBlank()) "https://wa.me/$normalizedPhone?text=$encoded"
+                        else "https://wa.me/?text=$encoded"
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/?text=$msg")))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }.onFailure {
+                            runCatching { clipboard.setText(AnnotatedString(msg)) }
                         }
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).height(48.dp)
                 ) { Text("Access key 🔑 ?") }
                 OutlinedButton(
                     onClick = {
+                        val targetUrl = whatsappChannelUrl.ifBlank { "https://whatsapp.com/channel/" }
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://whatsapp.com/channel/")))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                        }.onFailure {
+                            runCatching { clipboard.setText(AnnotatedString(targetUrl)) }
                         }
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).height(48.dp)
                 ) { Text("WhatsApp Channel") }
             }
         }
